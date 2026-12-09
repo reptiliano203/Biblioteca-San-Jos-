@@ -1,0 +1,6 @@
+{
+  "name": "Biblioteca San José — Buscador Académico",
+  "description": "Buscador temático y de géneros para archivo digital en Mega.nz con previsualización, generador de citas bibliográficas y herramientas PDF.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
