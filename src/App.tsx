@@ -500,7 +500,7 @@ export default function App() {
                     : 'Conectando con el repositorio digital de Mega.nz'}
                 </p>
                 <h1 className="mt-1 text-3xl font-semibold tracking-tight text-stone-900 sm:text-4xl">
-                  Buscador de archivo académico
+                  Buscador
                 </h1>
               </div>
 
