@@ -4,24 +4,12 @@ import { PDFDocument, StandardFonts, rgb, degrees } from 'pdf-lib';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
+import { fetchMegaFileBytesClient } from './megaClient';
+
 export { pdfjsLib };
 
-export function getMegaStreamUrl(nodeId: string, megaUrl: string, download = false): string {
-  const params = new URLSearchParams({
-    url: megaUrl,
-    ...(download ? { download: '1' } : {}),
-  });
-  return `/api/mega/stream/${encodeURIComponent(nodeId)}?${params.toString()}`;
-}
-
 export async function fetchMegaPdfBytes(nodeId: string, megaUrl: string): Promise<Uint8Array> {
-  const res = await fetch(getMegaStreamUrl(nodeId, megaUrl, false));
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    throw new Error(errText || 'No se pudo descargar el PDF desde Mega.nz.');
-  }
-  const buf = await res.arrayBuffer();
-  return new Uint8Array(buf);
+  return fetchMegaFileBytesClient(nodeId, megaUrl);
 }
 
 export async function extractPdfTextFromBytes(

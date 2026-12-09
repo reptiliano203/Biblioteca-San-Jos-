@@ -29,12 +29,15 @@ import {
   normalizeText,
   triggerTextDownload,
 } from './utils/citationUtils';
-import { getMegaStreamUrl } from './utils/pdfUtils';
+import {
+  DEFAULT_MEGA_URL,
+  downloadMegaFileToDisk,
+  loadMegaCatalogClient,
+} from './utils/megaClient';
 import { CitationModal } from './components/CitationModal';
 import { PreviewDrawer } from './components/PreviewDrawer';
 import { PdfToolsStudio } from './components/PdfToolsStudio';
 
-const DEFAULT_MEGA_URL = 'https://mega.nz/folder/dMoARKSI#m-9nknJmsMT-pHoVjzmrSw';
 const CITATIONS_STORAGE_KEY = 'bsj_saved_citations_v1';
 const PAGE_SIZE = 36;
 
@@ -89,26 +92,51 @@ export default function App() {
     }
   }, [savedCitations]);
 
+  const [downloadingId, setDownloadingId] = useState('');
+
   const fetchCatalog = async (targetUrl: string, refresh = false) => {
     setLoadingCatalog(true);
     setCatalogError('');
     try {
-      const params = new URLSearchParams({
-        url: targetUrl,
-        ...(refresh ? { refresh: '1' } : {}),
-      });
-      const res = await fetch(`/api/mega/catalog?${params.toString()}`);
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'No se pudo leer la carpeta de Mega.nz.');
-      }
+      const data = await loadMegaCatalogClient(targetUrl, refresh);
       setCatalog(data);
       setMegaUrl(targetUrl);
       setPage(1);
-    } catch (err: any) {
-      setCatalogError(err?.message || 'Error al conectar con Mega.nz.');
+    } catch (clientErr: any) {
+      // Optional server fallback when running with Express backend
+      try {
+        const params = new URLSearchParams({
+          url: targetUrl,
+          ...(refresh ? { refresh: '1' } : {}),
+        });
+        const res = await fetch(`/api/mega/catalog?${params.toString()}`);
+        const contentType = res.headers.get('content-type') || '';
+        if (!contentType.includes('application/json')) {
+          throw clientErr;
+        }
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.error || clientErr?.message || 'No se pudo leer la carpeta de Mega.nz.');
+        }
+        setCatalog(data);
+        setMegaUrl(targetUrl);
+        setPage(1);
+      } catch (err: any) {
+        setCatalogError(clientErr?.message || err?.message || 'Error al conectar con Mega.nz.');
+      }
     } finally {
       setLoadingCatalog(false);
+    }
+  };
+
+  const handleDownloadItem = async (item: CatalogItem) => {
+    setDownloadingId(item.id);
+    try {
+      await downloadMegaFileToDisk(item);
+    } catch (err: any) {
+      setCatalogError(err?.message || 'No se pudo descargar el archivo desde Mega.nz.');
+    } finally {
+      setDownloadingId('');
     }
   };
 
@@ -696,15 +724,20 @@ export default function App() {
                                 PDF
                               </button>
                             )}
-                            <a
-                              href={getMegaStreamUrl(item.id, item.megaUrl, true)}
-                              download={item.name}
-                              className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-stone-200 bg-white text-stone-600 hover:bg-stone-100 hover:text-stone-900"
+                            <button
+                              type="button"
+                              disabled={downloadingId === item.id}
+                              onClick={() => handleDownloadItem(item)}
+                              className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-stone-200 bg-white text-stone-600 hover:bg-stone-100 hover:text-stone-900 disabled:opacity-50"
                               title="Descargar archivo"
                               aria-label="Descargar archivo"
                             >
-                              <Download className="h-3.5 w-3.5" />
-                            </a>
+                              {downloadingId === item.id ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#1E3A8A]" />
+                              ) : (
+                                <Download className="h-3.5 w-3.5" />
+                              )}
+                            </button>
                           </div>
                         </article>
                       );

@@ -337,7 +337,12 @@ async function loadMegaCatalog(url: string, forceRefresh = false): Promise<Cache
         return;
       }
 
-      const id: string = node.nodeId || `${items.length}-${rawName}`;
+      const handleId = Array.isArray(node.downloadId)
+        ? node.downloadId[1]
+        : typeof node.nodeId === 'string'
+          ? node.nodeId
+          : `${items.length}-${rawName}`;
+      const id = String(handleId);
       nodesById.set(id, node);
 
       const dotIdx = rawName.lastIndexOf('.');
