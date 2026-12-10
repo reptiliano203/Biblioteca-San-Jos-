@@ -286,7 +286,7 @@ export default function App() {
         {/* Mobile navigation row */}
         <div className="flex items-center justify-around border-t border-stone-100 px-2 py-1.5 md:hidden">
           {[
-            { id: 'catalog', label: 'Catálogo' },
+            { id: 'catalog', label: 'Librería' },
             { id: 'coro', label: 'Coro' },
             { id: 'pdf', label: 'PDF' },
             { id: 'citations', label: `Citas (${savedCitations.length})` },
@@ -436,14 +436,14 @@ export default function App() {
                 Aún no has guardado citas
               </h2>
               <p className="mt-1 text-sm text-stone-600">
-                Pulsa «Citar» en cualquier documento del catálogo o del coro para añadirlo a tu bibliografía.
+                Pulsa «Citar» en cualquier documento de la librería o del coro para añadirlo a tu bibliografía.
               </p>
               <button
                 type="button"
                 onClick={() => setSection('catalog')}
                 className="mt-4 rounded-md bg-[#1E3A8A] px-4 py-2 text-xs font-medium text-white"
               >
-                Ir al catálogo
+                Ir a la librería
               </button>
             </div>
           ) : (
