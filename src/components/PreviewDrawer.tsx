@@ -51,6 +51,7 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
   const [copiedText, setCopiedText] = useState(false);
 
   const ext = item?.extension.toLowerCase() || '';
+  const isDrive = item?.source === 'drive';
   const isPdf = ext === 'pdf';
   const isAudio = ['mp3', 'wav', 'ogg'].includes(ext);
   const isImage = ['jpg', 'jpeg', 'png', 'webp'].includes(ext);
@@ -66,6 +67,7 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
     setViewMode('canvas');
     setMediaObjectUrl('');
 
+    if (item.source === 'drive') return;
     if (!isPdf && !isAudio && !isImage) return;
 
     let cancelled = false;
@@ -173,6 +175,17 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
   };
 
   const handleDirectDownload = async () => {
+    if (isDrive) {
+      const dlUrl = `https://drive.google.com/uc?export=download&id=${encodeURIComponent(item.id)}`;
+      const a = document.createElement('a');
+      a.href = dlUrl;
+      a.target = '_blank';
+      a.rel = 'noreferrer';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      return;
+    }
     setDownloading(true);
     try {
       await downloadMegaFileToDisk(item);
@@ -247,8 +260,8 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
           </div>
         </div>
 
-        {/* Sub-toolbar for PDF controls */}
-        {isPdf && !loading && !error && pdfDoc && (
+        {/* Sub-toolbar for PDF controls (Mega local canvas) */}
+        {!isDrive && isPdf && !loading && !error && pdfDoc && (
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-stone-200 bg-stone-50 px-6 py-2.5">
             <div className="flex items-center gap-1 rounded-md bg-stone-200/70 p-0.5">
               <button
@@ -333,7 +346,16 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
 
         {/* Main Viewport */}
         <div className="flex-1 overflow-auto bg-[#F3F2EE] p-6">
-          {isPdf ? (
+          {isDrive ? (
+            <div className="h-full min-h-[520px] w-full overflow-hidden rounded-lg border border-stone-300 bg-white shadow-xs">
+              <iframe
+                title={`Previsualización de ${item.cleanTitle}`}
+                src={`https://drive.google.com/file/d/${encodeURIComponent(item.id)}/preview`}
+                className="h-full w-full border-0"
+                allow="autoplay"
+              />
+            </div>
+          ) : isPdf ? (
             loading ? (
               <div className="flex h-full flex-col items-center justify-center gap-3 text-stone-600">
                 <Loader2 className="h-7 w-7 animate-spin text-[#1E3A8A]" />
@@ -478,12 +500,12 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
             <span className="truncate">{item.folderPath.join(' / ') || item.faculty}</span>
           </div>
           <a
-            href={item.megaUrl}
+            href={item.driveUrl || item.megaUrl}
             target="_blank"
             rel="noreferrer"
             className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 text-[#1E3A8A] hover:underline"
           >
-            Carpeta Mega
+            {isDrive ? 'Abrir en Drive' : 'Carpeta Mega'}
             <ExternalLink className="h-3 w-3" />
           </a>
         </div>

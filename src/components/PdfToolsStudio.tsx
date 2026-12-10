@@ -22,7 +22,7 @@ import { formatBytes, normalizeText, triggerBytesDownload, triggerTextDownload }
 import {
   extractPagesFromPdf,
   extractPdfTextFromBytes,
-  fetchMegaPdfBytes,
+  fetchCatalogItemPdfBytes,
   mergePdfBuffers,
   parsePageRange,
   pdfjsLib,
@@ -50,12 +50,14 @@ interface PageThumb {
 
 interface PdfToolsStudioProps {
   catalogItems: CatalogItem[];
+  choirItems?: CatalogItem[];
   incomingItem: CatalogItem | null;
   incomingBytes: Uint8Array | null;
 }
 
 export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
   catalogItems,
+  choirItems = [],
   incomingItem,
   incomingBytes,
 }) => {
@@ -86,12 +88,14 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
   });
   const [exportPngPage, setExportPngPage] = useState(1);
 
-  // Mega picker modal inside PDF tools
+  // Catalog picker modal inside PDF tools
   const [showMegaPicker, setShowMegaPicker] = useState(false);
+  const [pickerSource, setPickerSource] = useState<'mega' | 'drive'>('mega');
   const [megaSearch, setMegaSearch] = useState('');
   const [loadingMegaId, setLoadingMegaId] = useState('');
 
-  const pdfCatalogItems = catalogItems.filter((i) => i.extension.toLowerCase() === 'pdf');
+  const activeSourceList = pickerSource === 'drive' ? choirItems : catalogItems;
+  const pdfCatalogItems = activeSourceList.filter((i) => i.extension.toLowerCase() === 'pdf');
   const filteredMegaPdfs = megaSearch.trim()
     ? pdfCatalogItems
         .filter((i) => {
@@ -173,12 +177,12 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
       setError('');
       try {
         const bytes =
-          incomingBytes || (await fetchMegaPdfBytes(incomingItem.id, incomingItem.megaUrl));
+          incomingBytes || (await fetchCatalogItemPdfBytes(incomingItem));
         if (cancelled) return;
         const loaded = await loadPdfObject(
           incomingItem.name,
           bytes,
-          'Biblioteca Mega.nz'
+          incomingItem.source === 'drive' ? 'Coro (Google Drive)' : 'Biblioteca Mega.nz'
         );
         if (cancelled) return;
         await activateSinglePdf(loaded);
@@ -227,8 +231,12 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
     setLoadingMegaId(item.id);
     setError('');
     try {
-      const bytes = await fetchMegaPdfBytes(item.id, item.megaUrl);
-      const loaded = await loadPdfObject(item.name, bytes, 'Mega.nz');
+      const bytes = await fetchCatalogItemPdfBytes(item);
+      const loaded = await loadPdfObject(
+        item.name,
+        bytes,
+        item.source === 'drive' ? 'Coro (Drive)' : 'Mega.nz'
+      );
       if (activeTool === 'merge') {
         setMergeQueue((prev) => [...prev, loaded]);
       } else {
@@ -429,7 +437,7 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
             className="inline-flex items-center gap-2 whitespace-nowrap shrink-0 rounded-md border border-stone-300 bg-white px-3.5 py-2 text-xs font-medium text-stone-700 hover:bg-stone-50"
           >
             <Search className="h-3.5 w-3.5" />
-            Elegir PDF de Mega
+            Elegir PDF del archivo
           </button>
           <label className="inline-flex cursor-pointer items-center gap-2 whitespace-nowrap shrink-0 rounded-md bg-[#1E3A8A] px-4 py-2 text-xs font-medium text-white hover:bg-[#172D6B]">
             <Upload className="h-3.5 w-3.5" />
@@ -932,7 +940,7 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
           <div className="w-full max-w-2xl rounded-lg border border-stone-200 bg-white shadow-xl">
             <div className="flex items-center justify-between border-b border-stone-200 px-5 py-4">
               <h3 className="text-base font-semibold text-stone-900">
-                Seleccionar PDF desde la carpeta de Mega.nz
+                Seleccionar PDF del repositorio
               </h3>
               <button
                 type="button"
@@ -943,11 +951,37 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
               </button>
             </div>
             <div className="p-5">
+              {choirItems.length > 0 && (
+                <div className="mb-3 flex items-center gap-1 rounded-md bg-stone-100 p-1">
+                  <button
+                    type="button"
+                    onClick={() => setPickerSource('mega')}
+                    className={`flex-1 rounded py-1.5 text-xs font-medium transition-colors ${
+                      pickerSource === 'mega' ? 'bg-white text-[#1E3A8A] shadow-xs' : 'text-stone-600'
+                    }`}
+                  >
+                    Libros (Mega)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPickerSource('drive')}
+                    className={`flex-1 rounded py-1.5 text-xs font-medium transition-colors ${
+                      pickerSource === 'drive' ? 'bg-white text-[#1E3A8A] shadow-xs' : 'text-stone-600'
+                    }`}
+                  >
+                    Coro (Google Drive)
+                  </button>
+                </div>
+              )}
               <input
                 type="text"
                 value={megaSearch}
                 onChange={(e) => setMegaSearch(e.target.value)}
-                placeholder="Buscar libro PDF por título o tema..."
+                placeholder={
+                  pickerSource === 'drive'
+                    ? 'Buscar partitura o canto PDF...'
+                    : 'Buscar libro PDF por título o tema...'
+                }
                 className="w-full rounded-md border border-stone-300 px-3.5 py-2 text-sm focus:border-[#1E3A8A] focus:outline-none"
                 autoFocus
               />

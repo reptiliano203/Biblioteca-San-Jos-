@@ -28,7 +28,7 @@ export function itemToCitationMetadata(item: CatalogItem): CitationMetadata {
     publisher: item.publisher || 'Archivo Digital Biblioteca San José',
     city: '',
     edition: '',
-    url: item.megaUrl,
+    url: item.driveUrl || item.megaUrl,
     topic: item.topic,
     format: item.extension.toUpperCase(),
   };
@@ -80,7 +80,10 @@ export function formatCitation(meta: CitationMetadata, format: CitationFormat): 
         ? `${parsedAuthor.last}, ${parsedAuthor.full.replace(parsedAuthor.last, '').trim()}`
         : parsedAuthor.last;
       const editionPart = editionClean ? `, ${editionClean}` : '';
-      return `${authorPart}. *${titleClean}*${editionPart}. ${publisherClean}, ${yearClean}. Archivo digital en Mega.nz, ${meta.url}.`;
+      const repoLabel = meta.url.includes('drive.google.com')
+        ? 'Archivo digital en Google Drive'
+        : 'Archivo digital en Mega.nz';
+      return `${authorPart}. *${titleClean}*${editionPart}. ${publisherClean}, ${yearClean}. ${repoLabel}, ${meta.url}.`;
     }
     case 'Chicago': {
       const authorPart = parsedAuthor.initials

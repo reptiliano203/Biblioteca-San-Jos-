@@ -1,21 +1,12 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  Search,
-  Eye,
   Quote,
-  Wrench,
   Download,
-  SlidersHorizontal,
-  RefreshCw,
-  ChevronLeft,
-  ChevronRight,
   X,
   Copy,
   Check,
   Trash2,
   FolderTree,
-  Loader2,
-  AlertCircle,
 } from 'lucide-react';
 import type {
   CatalogItem,
@@ -24,9 +15,7 @@ import type {
   CitationMetadata,
 } from './types';
 import {
-  formatBytes,
   formatCitation,
-  normalizeText,
   triggerTextDownload,
 } from './utils/citationUtils';
 import {
@@ -37,34 +26,34 @@ import {
 import { CitationModal } from './components/CitationModal';
 import { PreviewDrawer } from './components/PreviewDrawer';
 import { PdfToolsStudio } from './components/PdfToolsStudio';
+import { CatalogSearchView } from './components/CatalogSearchView';
 
+const DEFAULT_DRIVE_URL =
+  'https://drive.google.com/drive/folders/1UOebmXCpCdayOq8pn8jT4vn16F7RZmX1';
 const CITATIONS_STORAGE_KEY = 'bsj_saved_citations_v1';
-const PAGE_SIZE = 36;
 
-type AppSection = 'catalog' | 'pdf' | 'citations';
-type SortKey = 'relevance' | 'title_asc' | 'year_desc' | 'size_desc';
+type AppSection = 'catalog' | 'coro' | 'pdf' | 'citations';
 
 export default function App() {
   const [section, setSection] = useState<AppSection>('catalog');
+
+  // Mega.nz Books Catalog state
   const [megaUrl, setMegaUrl] = useState(DEFAULT_MEGA_URL);
   const [catalog, setCatalog] = useState<CatalogResponse | null>(null);
   const [loadingCatalog, setLoadingCatalog] = useState(true);
   const [catalogError, setCatalogError] = useState('');
 
-  // Search & Facets
-  const [query, setQuery] = useState('');
-  const [selectedFaculty, setSelectedFaculty] = useState('');
-  const [selectedTopic, setSelectedTopic] = useState('');
-  const [selectedGenre, setSelectedGenre] = useState('');
-  const [selectedExt, setSelectedExt] = useState('');
-  const [selectedPublisher, setSelectedPublisher] = useState('');
-  const [sortBy, setSortBy] = useState<SortKey>('relevance');
-  const [page, setPage] = useState(1);
-  const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
+  // Google Drive Coro Catalog state
+  const [driveUrl, setDriveUrl] = useState(DEFAULT_DRIVE_URL);
+  const [driveCatalog, setDriveCatalog] = useState<CatalogResponse | null>(null);
+  const [loadingDrive, setLoadingDrive] = useState(true);
+  const [driveError, setDriveError] = useState('');
 
-  // Mega Source Modal
+  // Source Modals
   const [showSourceModal, setShowSourceModal] = useState(false);
   const [urlInput, setUrlInput] = useState(DEFAULT_MEGA_URL);
+  const [showDriveModal, setShowDriveModal] = useState(false);
+  const [driveUrlInput, setDriveUrlInput] = useState(DEFAULT_DRIVE_URL);
 
   // Active item overlays / cross-tool handoffs
   const [citeItem, setCiteItem] = useState<CatalogItem | null>(null);
@@ -101,9 +90,7 @@ export default function App() {
       const data = await loadMegaCatalogClient(targetUrl, refresh);
       setCatalog(data);
       setMegaUrl(targetUrl);
-      setPage(1);
     } catch (clientErr: any) {
-      // Optional server fallback when running with Express backend
       try {
         const params = new URLSearchParams({
           url: targetUrl,
@@ -116,11 +103,12 @@ export default function App() {
         }
         const data = await res.json();
         if (!res.ok) {
-          throw new Error(data.error || clientErr?.message || 'No se pudo leer la carpeta de Mega.nz.');
+          throw new Error(
+            data.error || clientErr?.message || 'No se pudo leer la carpeta de Mega.nz.'
+          );
         }
         setCatalog(data);
         setMegaUrl(targetUrl);
-        setPage(1);
       } catch (err: any) {
         setCatalogError(clientErr?.message || err?.message || 'Error al conectar con Mega.nz.');
       }
@@ -129,7 +117,45 @@ export default function App() {
     }
   };
 
+  const fetchDriveCatalog = async (targetUrl: string, refresh = false) => {
+    setLoadingDrive(true);
+    setDriveError('');
+    try {
+      const params = new URLSearchParams({
+        url: targetUrl,
+        ...(refresh ? { refresh: '1' } : {}),
+      });
+      const res = await fetch(`/api/drive/catalog?${params.toString()}`);
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        throw new Error('No se recibió una respuesta válida del servidor para Google Drive.');
+      }
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'No se pudo leer la carpeta de Google Drive.');
+      }
+      setDriveCatalog(data);
+      setDriveUrl(targetUrl);
+    } catch (err: any) {
+      setDriveError(err?.message || 'Error al conectar con Google Drive.');
+    } finally {
+      setLoadingDrive(false);
+    }
+  };
+
   const handleDownloadItem = async (item: CatalogItem) => {
+    if (item.source === 'drive') {
+      const dlUrl = `https://drive.google.com/uc?export=download&id=${encodeURIComponent(item.id)}`;
+      const a = document.createElement('a');
+      a.href = dlUrl;
+      a.target = '_blank';
+      a.rel = 'noreferrer';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      return;
+    }
+
     setDownloadingId(item.id);
     try {
       await downloadMegaFileToDisk(item);
@@ -142,80 +168,8 @@ export default function App() {
 
   useEffect(() => {
     fetchCatalog(DEFAULT_MEGA_URL, false);
+    fetchDriveCatalog(DEFAULT_DRIVE_URL, false);
   }, []);
-
-  const filteredItems = useMemo(() => {
-    if (!catalog) return [];
-    const tokens = normalizeText(query)
-      .split(/\s+/)
-      .filter(Boolean);
-
-    const list = catalog.items.filter((item) => {
-      if (selectedFaculty && item.faculty !== selectedFaculty) return false;
-      if (selectedTopic && item.topic !== selectedTopic) return false;
-      if (selectedGenre && item.genre !== selectedGenre) return false;
-      if (selectedExt && item.extension.toUpperCase() !== selectedExt) return false;
-      if (selectedPublisher && item.publisher !== selectedPublisher) return false;
-
-      if (tokens.length > 0) {
-        const haystack = normalizeText(
-          `${item.cleanTitle} ${item.name} ${item.author} ${item.topic} ${item.genre} ${item.publisher} ${item.year} ${item.folderPath.join(' ')}`
-        );
-        for (const t of tokens) {
-          if (!haystack.includes(t)) return false;
-        }
-      }
-      return true;
-    });
-
-    if (sortBy === 'title_asc') {
-      list.sort((a, b) => a.cleanTitle.localeCompare(b.cleanTitle, 'es'));
-    } else if (sortBy === 'year_desc') {
-      list.sort((a, b) => (parseInt(b.year || '0', 10) || 0) - (parseInt(a.year || '0', 10) || 0));
-    } else if (sortBy === 'size_desc') {
-      list.sort((a, b) => b.size - a.size);
-    } else if (tokens.length > 0) {
-      // Score exact title matches higher on relevance
-      list.sort((a, b) => {
-        const aTitle = normalizeText(a.cleanTitle);
-        const bTitle = normalizeText(b.cleanTitle);
-        const aHits = tokens.filter((t) => aTitle.includes(t)).length;
-        const bHits = tokens.filter((t) => bTitle.includes(t)).length;
-        return bHits - aHits;
-      });
-    }
-
-    return list;
-  }, [
-    catalog,
-    query,
-    selectedFaculty,
-    selectedTopic,
-    selectedGenre,
-    selectedExt,
-    selectedPublisher,
-    sortBy,
-  ]);
-
-  useEffect(() => {
-    setPage(1);
-  }, [query, selectedFaculty, selectedTopic, selectedGenre, selectedExt, selectedPublisher, sortBy]);
-
-  const totalPages = Math.max(1, Math.ceil(filteredItems.length / PAGE_SIZE));
-  const pagedItems = filteredItems.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
-
-  const hasActiveFilters = Boolean(
-    query || selectedFaculty || selectedTopic || selectedGenre || selectedExt || selectedPublisher
-  );
-
-  const clearFilters = () => {
-    setQuery('');
-    setSelectedFaculty('');
-    setSelectedTopic('');
-    setSelectedGenre('');
-    setSelectedExt('');
-    setSelectedPublisher('');
-  };
 
   const savedCitationIds = useMemo(
     () => new Set(savedCitations.map((c) => c.id)),
@@ -237,167 +191,6 @@ export default function App() {
     setPdfPrefillItem(item);
     setPdfPrefillBytes(bytes || null);
     setSection('pdf');
-  };
-
-  const renderFilterSidebar = () => {
-    if (!catalog) return null;
-    return (
-      <div className="space-y-6">
-        {hasActiveFilters && (
-          <button
-            type="button"
-            onClick={clearFilters}
-            className="w-full rounded-md border border-stone-300 bg-white px-3 py-2 text-xs font-medium text-stone-700 hover:bg-stone-50"
-          >
-            Limpiar todos los filtros
-          </button>
-        )}
-
-        {/* Facultad */}
-        <div>
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-stone-500">
-            Colección / Facultad
-          </h3>
-          <div className="mt-2 space-y-0.5">
-            {catalog.facets.faculties.map((f) => {
-              const active = selectedFaculty === f.name;
-              return (
-                <button
-                  key={f.name}
-                  type="button"
-                  onClick={() => setSelectedFaculty(active ? '' : f.name)}
-                  className={`flex w-full items-center justify-between gap-2 rounded px-2.5 py-1.5 text-left text-xs transition-colors ${
-                    active
-                      ? 'bg-[#1E3A8A] font-medium text-white'
-                      : 'text-stone-700 hover:bg-stone-100'
-                  }`}
-                >
-                  <span className="truncate">{f.name}</span>
-                  <span className={`font-mono tabular-nums ${active ? 'text-blue-100' : 'text-stone-400'}`}>
-                    {f.count}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Temas */}
-        <div className="border-t border-stone-200 pt-5">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-stone-500">
-            Temas
-          </h3>
-          <div className="mt-2 max-h-64 space-y-0.5 overflow-y-auto pr-1">
-            {catalog.facets.topics.map((t) => {
-              const active = selectedTopic === t.name;
-              return (
-                <button
-                  key={t.name}
-                  type="button"
-                  onClick={() => setSelectedTopic(active ? '' : t.name)}
-                  className={`flex w-full items-center justify-between gap-2 rounded px-2.5 py-1.5 text-left text-xs transition-colors ${
-                    active
-                      ? 'bg-[#1E3A8A] font-medium text-white'
-                      : 'text-stone-700 hover:bg-stone-100'
-                  }`}
-                >
-                  <span className="truncate">{t.name}</span>
-                  <span className={`font-mono tabular-nums ${active ? 'text-blue-100' : 'text-stone-400'}`}>
-                    {t.count}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Géneros */}
-        <div className="border-t border-stone-200 pt-5">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-stone-500">
-            Géneros
-          </h3>
-          <div className="mt-2 space-y-0.5">
-            {catalog.facets.genres.map((g) => {
-              const active = selectedGenre === g.name;
-              return (
-                <button
-                  key={g.name}
-                  type="button"
-                  onClick={() => setSelectedGenre(active ? '' : g.name)}
-                  className={`flex w-full items-center justify-between gap-2 rounded px-2.5 py-1.5 text-left text-xs transition-colors ${
-                    active
-                      ? 'bg-[#1E3A8A] font-medium text-white'
-                      : 'text-stone-700 hover:bg-stone-100'
-                  }`}
-                >
-                  <span className="truncate">{g.name}</span>
-                  <span className={`font-mono tabular-nums ${active ? 'text-blue-100' : 'text-stone-400'}`}>
-                    {g.count}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Formatos */}
-        <div className="border-t border-stone-200 pt-5">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-stone-500">
-            Formato de archivo
-          </h3>
-          <div className="mt-2 flex flex-wrap gap-1.5">
-            {catalog.facets.extensions.slice(0, 10).map((ext) => {
-              const active = selectedExt === ext.name;
-              return (
-                <button
-                  key={ext.name}
-                  type="button"
-                  onClick={() => setSelectedExt(active ? '' : ext.name)}
-                  className={`whitespace-nowrap shrink-0 rounded border px-2.5 py-1 font-mono text-[11px] tabular-nums transition-colors ${
-                    active
-                      ? 'border-[#1E3A8A] bg-[#1E3A8A] text-white'
-                      : 'border-stone-200 bg-white text-stone-700 hover:bg-stone-50'
-                  }`}
-                >
-                  {ext.name} ({ext.count})
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Editoriales */}
-        {catalog.facets.publishers.length > 0 && (
-          <div className="border-t border-stone-200 pt-5">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-stone-500">
-              Editorial / Colección
-            </h3>
-            <div className="mt-2 max-h-52 space-y-0.5 overflow-y-auto pr-1">
-              {catalog.facets.publishers.map((p) => {
-                const active = selectedPublisher === p.name;
-                return (
-                  <button
-                    key={p.name}
-                    type="button"
-                    onClick={() => setSelectedPublisher(active ? '' : p.name)}
-                    className={`flex w-full items-center justify-between gap-2 rounded px-2.5 py-1.5 text-left text-xs transition-colors ${
-                      active
-                        ? 'bg-[#1E3A8A] font-medium text-white'
-                        : 'text-stone-700 hover:bg-stone-100'
-                    }`}
-                  >
-                    <span className="truncate">{p.name}</span>
-                    <span className={`font-mono tabular-nums ${active ? 'text-blue-100' : 'text-stone-400'}`}>
-                      {p.count}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        )}
-      </div>
-    );
   };
 
   return (
@@ -425,7 +218,18 @@ export default function App() {
                   : 'border-transparent text-stone-600 hover:text-stone-900'
               }`}
             >
-              Catálogo
+              Librería
+            </button>
+            <button
+              type="button"
+              onClick={() => setSection('coro')}
+              className={`whitespace-nowrap shrink-0 border-b-2 py-1 transition-colors ${
+                section === 'coro'
+                  ? 'border-[#1E3A8A] text-[#1E3A8A]'
+                  : 'border-transparent text-stone-600 hover:text-stone-900'
+              }`}
+            >
+              Coro
             </button>
             <button
               type="button"
@@ -453,16 +257,29 @@ export default function App() {
 
           {/* Zone 3: 1 Primary Action */}
           <div className="flex items-center shrink-0">
-            <button
-              type="button"
-              onClick={() => {
-                setUrlInput(megaUrl);
-                setShowSourceModal(true);
-              }}
-              className="rounded-md bg-[#1E3A8A] px-4 py-2 text-xs font-medium text-white whitespace-nowrap shrink-0 transition-colors hover:bg-[#172D6B]"
-            >
-              Carpeta Mega
-            </button>
+            {section === 'coro' ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setDriveUrlInput(driveUrl);
+                  setShowDriveModal(true);
+                }}
+                className="rounded-md bg-[#1E3A8A] px-4 py-2 text-xs font-medium text-white whitespace-nowrap shrink-0 transition-colors hover:bg-[#172D6B]"
+              >
+                Carpeta Drive
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setUrlInput(megaUrl);
+                  setShowSourceModal(true);
+                }}
+                className="rounded-md bg-[#1E3A8A] px-4 py-2 text-xs font-medium text-white whitespace-nowrap shrink-0 transition-colors hover:bg-[#172D6B]"
+              >
+                Carpeta Mega
+              </button>
+            )}
           </div>
         </div>
 
@@ -470,6 +287,7 @@ export default function App() {
         <div className="flex items-center justify-around border-t border-stone-100 px-2 py-1.5 md:hidden">
           {[
             { id: 'catalog', label: 'Catálogo' },
+            { id: 'coro', label: 'Coro' },
             { id: 'pdf', label: 'PDF' },
             { id: 'citations', label: `Citas (${savedCitations.length})` },
           ].map((nav) => (
@@ -489,305 +307,57 @@ export default function App() {
 
       {/* MAIN CONTENT */}
       {section === 'catalog' && (
-        <main className="mx-auto max-w-[1400px] px-4 py-8 sm:px-6">
-          {/* Search & Header Hero Strip */}
-          <section className="border-b border-stone-200 pb-6">
-            <div className="flex flex-wrap items-end justify-between gap-4">
-              <div>
-                <p className="text-xs text-stone-500">
-                  {catalog
-                    ? `${catalog.rootName} · ${catalog.totalFiles.toLocaleString('es-ES')} documentos en ${catalog.totalFolders} carpetas`
-                    : 'Conectando con el repositorio digital de Mega.nz'}
-                </p>
-                <h1 className="mt-1 text-3xl font-semibold tracking-tight text-stone-900 sm:text-4xl">
-                  Buscador
-                </h1>
-              </div>
+        <CatalogSearchView
+          title="Buscador"
+          subtitleLoading="Conectando con el repositorio digital de Mega.nz"
+          searchPlaceholder="Buscar por título, autor, tema, género, editorial (Herder, Gredos, BAC, Schmaus, Trinidad)..."
+          loadingTitle="Descifrando catálogo completo desde Mega.nz..."
+          loadingSubtitle="Indexando carpetas, temas, géneros y colecciones editoriales."
+          errorTitle="No se pudo cargar la carpeta de Mega"
+          facultyLabel="Colección / Facultad"
+          topicLabel="Temas"
+          genreLabel="Géneros"
+          publisherLabel="Editorial / Colección"
+          catalog={catalog}
+          loading={loadingCatalog}
+          error={catalogError}
+          downloadingId={downloadingId}
+          onRefresh={() => fetchCatalog(megaUrl, true)}
+          onPreview={(item) => setPreviewItem(item)}
+          onCite={(item) => setCiteItem(item)}
+          onOpenPdfTools={(item) => handleSendToPdfTools(item)}
+          onDownload={handleDownloadItem}
+        />
+      )}
 
-              {catalog && (
-                <button
-                  type="button"
-                  onClick={() => fetchCatalog(megaUrl, true)}
-                  disabled={loadingCatalog}
-                  className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-stone-200 bg-white px-3 py-2 text-xs font-medium text-stone-700 hover:bg-stone-50 disabled:opacity-50"
-                >
-                  <RefreshCw className={`h-3.5 w-3.5 ${loadingCatalog ? 'animate-spin' : ''}`} />
-                  Actualizar índice
-                </button>
-              )}
-            </div>
-
-            {/* Search Input + Sort Row */}
-            <div className="mt-5 flex flex-col gap-3 sm:flex-row sm:items-center">
-              <div className="relative flex-1">
-                <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-stone-400" />
-                <input
-                  type="search"
-                  value={query}
-                  onChange={(e) => setQuery(e.target.value)}
-                  placeholder="Buscar por título, autor, tema, género, editorial (Herder, Gredos, BAC, Schmaus, Trinidad)..."
-                  className="w-full rounded-md border border-stone-300 bg-white py-2.5 pl-10 pr-4 text-sm text-stone-900 placeholder:text-stone-400 focus:border-[#1E3A8A] focus:outline-none"
-                />
-              </div>
-
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setMobileFiltersOpen(true)}
-                  className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-stone-300 bg-white px-3.5 py-2.5 text-xs font-medium text-stone-700 lg:hidden"
-                >
-                  <SlidersHorizontal className="h-3.5 w-3.5" />
-                  Filtros
-                </button>
-
-                <select
-                  value={sortBy}
-                  onChange={(e) => setSortBy(e.target.value as SortKey)}
-                  aria-label="Ordenar resultados"
-                  className="rounded-md border border-stone-300 bg-white px-3 py-2.5 text-xs font-medium text-stone-700 focus:border-[#1E3A8A] focus:outline-none"
-                >
-                  <option value="relevance">Orden: Relevancia</option>
-                  <option value="title_asc">Orden: Título A–Z</option>
-                  <option value="year_desc">Orden: Año más reciente</option>
-                  <option value="size_desc">Orden: Mayor tamaño</option>
-                </select>
-              </div>
-            </div>
-          </section>
-
-          {/* Catalog Loading / Error / Results */}
-          {loadingCatalog && !catalog ? (
-            <div className="flex min-h-[400px] flex-col items-center justify-center gap-3 text-stone-600">
-              <Loader2 className="h-7 w-7 animate-spin text-[#1E3A8A]" />
-              <p className="text-sm font-medium">
-                Descifrando catálogo completo desde Mega.nz...
-              </p>
-              <p className="text-xs text-stone-500">
-                Indexando carpetas, temas, géneros y colecciones editoriales.
-              </p>
-            </div>
-          ) : catalogError ? (
-            <div className="mx-auto mt-10 max-w-lg rounded-lg border border-red-200 bg-white p-6 text-center">
-              <AlertCircle className="mx-auto h-7 w-7 text-red-600" />
-              <h2 className="mt-3 text-lg font-semibold text-stone-900">
-                No se pudo cargar la carpeta de Mega
-              </h2>
-              <p className="mt-1 text-sm text-stone-600">{catalogError}</p>
-              <button
-                type="button"
-                onClick={() => fetchCatalog(megaUrl, true)}
-                className="mt-4 rounded-md bg-[#1E3A8A] px-4 py-2 text-xs font-medium text-white"
-              >
-                Reintentar conexión
-              </button>
-            </div>
-          ) : (
-            <div className="mt-6 grid grid-cols-1 gap-8 lg:grid-cols-12">
-              {/* Desktop Facet Rail */}
-              <aside className="hidden lg:col-span-3 lg:block">
-                <div className="sticky top-20 rounded-lg border border-stone-200 bg-white p-5">
-                  {renderFilterSidebar()}
-                </div>
-              </aside>
-
-              {/* Results List */}
-              <div className="lg:col-span-9">
-                {/* Active summary & pagination header */}
-                <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-                  <p className="font-mono text-xs tabular-nums text-stone-600">
-                    {filteredItems.length.toLocaleString('es-ES')} resultados
-                    {hasActiveFilters ? ' filtrados' : ' en el archivo'}
-                    {' · '}
-                    Página {page} de {totalPages}
-                  </p>
-
-                  {totalPages > 1 && (
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        disabled={page <= 1}
-                        onClick={() => setPage((p) => Math.max(1, p - 1))}
-                        className="flex h-8 w-8 items-center justify-center rounded border border-stone-200 bg-white text-stone-700 hover:bg-stone-50 disabled:opacity-40"
-                        aria-label="Página anterior"
-                      >
-                        <ChevronLeft className="h-4 w-4" />
-                      </button>
-                      <span className="px-2 font-mono text-xs tabular-nums text-stone-600">
-                        {page} / {totalPages}
-                      </span>
-                      <button
-                        type="button"
-                        disabled={page >= totalPages}
-                        onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-                        className="flex h-8 w-8 items-center justify-center rounded border border-stone-200 bg-white text-stone-700 hover:bg-stone-50 disabled:opacity-40"
-                        aria-label="Página siguiente"
-                      >
-                        <ChevronRight className="h-4 w-4" />
-                      </button>
-                    </div>
-                  )}
-                </div>
-
-                {pagedItems.length === 0 ? (
-                  <div className="rounded-lg border border-stone-200 bg-white p-10 text-center">
-                    <p className="text-base font-medium text-stone-900">
-                      No hay documentos que coincidan con tu búsqueda.
-                    </p>
-                    <p className="mt-1 text-xs text-stone-500">
-                      Prueba a retirar alguno de los filtros de tema o género o usa términos más amplios.
-                    </p>
-                    <button
-                      type="button"
-                      onClick={clearFilters}
-                      className="mt-4 rounded-md bg-[#1E3A8A] px-4 py-2 text-xs font-medium text-white"
-                    >
-                      Restablecer filtros
-                    </button>
-                  </div>
-                ) : (
-                  <div className="divide-y divide-stone-200 rounded-lg border border-stone-200 bg-white">
-                    {pagedItems.map((item) => {
-                      const isPdf = item.extension.toLowerCase() === 'pdf';
-                      return (
-                        <article
-                          key={item.id}
-                          className="flex flex-col justify-between gap-4 px-5 py-4 transition-colors hover:bg-stone-50/70 sm:flex-row sm:items-center"
-                        >
-                          <div className="min-w-0 flex-1">
-                            {/* Unboxed inline metadata line (Zero-Pill Rule) */}
-                            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-stone-500">
-                              <span className="font-medium text-[#1E3A8A]">{item.topic}</span>
-                              <span aria-hidden="true">·</span>
-                              <span>{item.genre}</span>
-                              {item.publisher && (
-                                <>
-                                  <span aria-hidden="true">·</span>
-                                  <span>{item.publisher}</span>
-                                </>
-                              )}
-                              {item.year && (
-                                <>
-                                  <span aria-hidden="true">·</span>
-                                  <span className="font-mono tabular-nums">{item.year}</span>
-                                </>
-                              )}
-                              <span aria-hidden="true">·</span>
-                              <span className="font-mono tabular-nums">
-                                {item.extension.toUpperCase()} · {formatBytes(item.size)}
-                              </span>
-                            </div>
-
-                            {/* Title */}
-                            <h2 className="mt-1 text-base font-semibold leading-snug text-stone-900">
-                              <button
-                                type="button"
-                                onClick={() => setPreviewItem(item)}
-                                className="text-left hover:text-[#1E3A8A] hover:underline"
-                              >
-                                {item.cleanTitle}
-                              </button>
-                            </h2>
-
-                            {/* Author + Folder Breadcrumb */}
-                            <p className="mt-1 truncate text-xs text-stone-500">
-                              {item.author ? `${item.author} · ` : ''}
-                              {item.folderPath.join(' / ')}
-                            </p>
-                          </div>
-
-                          {/* Action Buttons */}
-                          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                            <button
-                              type="button"
-                              onClick={() => setPreviewItem(item)}
-                              className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-stone-200 bg-white px-3 py-1.5 text-xs font-medium text-stone-700 hover:bg-stone-100"
-                            >
-                              <Eye className="h-3.5 w-3.5" />
-                              Previsualizar
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setCiteItem(item)}
-                              className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-stone-200 bg-white px-3 py-1.5 text-xs font-medium text-stone-700 hover:bg-stone-100"
-                            >
-                              <Quote className="h-3.5 w-3.5" />
-                              Citar
-                            </button>
-                            {isPdf && (
-                              <button
-                                type="button"
-                                onClick={() => handleSendToPdfTools(item)}
-                                className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-stone-200 bg-white px-2.5 py-1.5 text-xs font-medium text-stone-700 hover:bg-stone-100"
-                                title="Abrir en Herramientas PDF"
-                              >
-                                <Wrench className="h-3.5 w-3.5" />
-                                PDF
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              disabled={downloadingId === item.id}
-                              onClick={() => handleDownloadItem(item)}
-                              className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-stone-200 bg-white text-stone-600 hover:bg-stone-100 hover:text-stone-900 disabled:opacity-50"
-                              title="Descargar archivo"
-                              aria-label="Descargar archivo"
-                            >
-                              {downloadingId === item.id ? (
-                                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#1E3A8A]" />
-                              ) : (
-                                <Download className="h-3.5 w-3.5" />
-                              )}
-                            </button>
-                          </div>
-                        </article>
-                      );
-                    })}
-                  </div>
-                )}
-
-                {/* Bottom pagination */}
-                {totalPages > 1 && (
-                  <div className="mt-5 flex items-center justify-between border-t border-stone-200 pt-4">
-                    <span className="font-mono text-xs tabular-nums text-stone-500">
-                      Mostrando {(page - 1) * PAGE_SIZE + 1}–
-                      {Math.min(page * PAGE_SIZE, filteredItems.length)} de{' '}
-                      {filteredItems.length.toLocaleString('es-ES')}
-                    </span>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        disabled={page <= 1}
-                        onClick={() => {
-                          setPage((p) => Math.max(1, p - 1));
-                          window.scrollTo({ top: 0, behavior: 'smooth' });
-                        }}
-                        className="rounded-md border border-stone-200 bg-white px-3 py-1.5 text-xs font-medium text-stone-700 hover:bg-stone-50 disabled:opacity-40"
-                      >
-                        Anterior
-                      </button>
-                      <button
-                        type="button"
-                        disabled={page >= totalPages}
-                        onClick={() => {
-                          setPage((p) => Math.min(totalPages, p + 1));
-                          window.scrollTo({ top: 0, behavior: 'smooth' });
-                        }}
-                        className="rounded-md border border-stone-200 bg-white px-3 py-1.5 text-xs font-medium text-stone-700 hover:bg-stone-50 disabled:opacity-40"
-                      >
-                        Siguiente
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
-        </main>
+      {section === 'coro' && (
+        <CatalogSearchView
+          title="Coro"
+          subtitleLoading="Conectando con el archivo musical en Google Drive"
+          searchPlaceholder="Buscar cantos, partituras, salmos, tiempos litúrgicos (Adviento, Cuaresma, Pascua, Taizé, Gabaráin)..."
+          loadingTitle="Indexando repertorio del Coro desde Google Drive..."
+          loadingSubtitle="Recorriendo carpetas de tiempos litúrgicos, salmos, graduales y partituras."
+          errorTitle="No se pudo cargar la carpeta de Google Drive"
+          facultyLabel="Carpeta / Sección"
+          topicLabel="Tiempo / Tema litúrgico"
+          genreLabel="Género / Recurso"
+          publisherLabel="Autor / Colección"
+          catalog={driveCatalog}
+          loading={loadingDrive}
+          error={driveError}
+          downloadingId={downloadingId}
+          onRefresh={() => fetchDriveCatalog(driveUrl, true)}
+          onPreview={(item) => setPreviewItem(item)}
+          onCite={(item) => setCiteItem(item)}
+          onOpenPdfTools={(item) => handleSendToPdfTools(item)}
+          onDownload={handleDownloadItem}
+        />
       )}
 
       {section === 'pdf' && (
         <PdfToolsStudio
           catalogItems={catalog?.items || []}
+          choirItems={driveCatalog?.items || []}
           incomingItem={pdfPrefillItem}
           incomingBytes={pdfPrefillBytes}
         />
@@ -866,7 +436,7 @@ export default function App() {
                 Aún no has guardado citas
               </h2>
               <p className="mt-1 text-sm text-stone-600">
-                Pulsa «Citar» en cualquier documento del catálogo para añadirlo a tu bibliografía.
+                Pulsa «Citar» en cualquier documento del catálogo o del coro para añadirlo a tu bibliografía.
               </p>
               <button
                 type="button"
@@ -910,26 +480,6 @@ export default function App() {
             </ul>
           )}
         </main>
-      )}
-
-      {/* Mobile Filters Drawer */}
-      {mobileFiltersOpen && (
-        <div className="fixed inset-0 z-50 flex bg-black/40 lg:hidden">
-          <div className="h-full w-80 max-w-full overflow-y-auto bg-white p-5 shadow-xl">
-            <div className="mb-4 flex items-center justify-between border-b border-stone-200 pb-3">
-              <h2 className="text-base font-semibold text-stone-900">Filtros del catálogo</h2>
-              <button
-                type="button"
-                onClick={() => setMobileFiltersOpen(false)}
-                className="rounded p-1.5 text-stone-500 hover:bg-stone-100"
-              >
-                <X className="h-5 w-5" />
-              </button>
-            </div>
-            {renderFilterSidebar()}
-          </div>
-          <div className="flex-1" onClick={() => setMobileFiltersOpen(false)} />
-        </div>
       )}
 
       {/* Mega Source Modal */}
@@ -981,6 +531,68 @@ export default function App() {
                   className="text-xs font-medium text-stone-600 hover:text-stone-900 hover:underline"
                 >
                   Restaurar biblioteca San José
+                </button>
+                <button
+                  type="submit"
+                  className="rounded-md bg-[#1E3A8A] px-4 py-2 text-xs font-medium text-white hover:bg-[#172D6B]"
+                >
+                  Indexar carpeta
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Google Drive Source Modal */}
+      {showDriveModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 backdrop-blur-[2px]"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-lg rounded-lg border border-stone-200 bg-white p-6 shadow-xl">
+            <div className="flex items-start justify-between gap-4">
+              <div className="flex items-center gap-2.5">
+                <FolderTree className="h-5 w-5 text-[#1E3A8A]" />
+                <h2 className="text-lg font-semibold text-stone-900">
+                  Origen de carpeta Google Drive (Coro)
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowDriveModal(false)}
+                className="rounded p-1 text-stone-500 hover:bg-stone-100"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            <p className="mt-2 text-xs leading-relaxed text-stone-600">
+              Carpeta pública de Google Drive actualmente indexada para el repertorio del Coro. Puedes refrescarla o pegar otro enlace público de carpeta de Google Drive.
+            </p>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                setShowDriveModal(false);
+                fetchDriveCatalog(driveUrlInput.trim() || DEFAULT_DRIVE_URL, true);
+                setSection('coro');
+              }}
+              className="mt-4 space-y-4"
+            >
+              <input
+                type="url"
+                required
+                value={driveUrlInput}
+                onChange={(e) => setDriveUrlInput(e.target.value)}
+                className="w-full rounded-md border border-stone-300 px-3 py-2 font-mono text-xs text-stone-800 focus:border-[#1E3A8A] focus:outline-none"
+              />
+              <div className="flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => setDriveUrlInput(DEFAULT_DRIVE_URL)}
+                  className="text-xs font-medium text-stone-600 hover:text-stone-900 hover:underline"
+                >
+                  Restaurar cantos litúrgicos
                 </button>
                 <button
                   type="submit"

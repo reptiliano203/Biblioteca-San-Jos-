@@ -4,6 +4,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { File as MegaFile } from 'megajs';
 import { GoogleGenAI, Type, ThinkingLevel } from '@google/genai';
+import { DEFAULT_DRIVE_URL, loadDriveCatalog } from './lib/driveIndexer.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -449,6 +450,63 @@ async function startServer() {
       res.status(500).json({
         error: error?.message || 'No se pudo cargar el índice de Mega.nz.',
       });
+    }
+  });
+
+  app.get('/api/drive/catalog', async (req, res) => {
+    try {
+      const targetUrl = typeof req.query.url === 'string' && req.query.url.trim()
+        ? req.query.url.trim()
+        : DEFAULT_DRIVE_URL;
+      const forceRefresh = req.query.refresh === '1';
+
+      const payload = await loadDriveCatalog(targetUrl, forceRefresh);
+      res.json(payload);
+    } catch (error: any) {
+      console.error('Error loading Drive catalog:', error);
+      res.status(500).json({
+        error: error?.message || 'No se pudo cargar el índice de Google Drive.',
+      });
+    }
+  });
+
+  app.get('/api/drive/file', async (req, res) => {
+    try {
+      const id = typeof req.query.id === 'string' ? req.query.id.trim() : '';
+      const fileName = typeof req.query.name === 'string' ? req.query.name.trim() : 'documento.pdf';
+      const asDownload = req.query.download === '1';
+
+      if (!id || !/^[a-zA-Z0-9_-]{10,}$/.test(id)) {
+        return res.status(400).json({ error: 'ID de archivo de Google Drive inválido.' });
+      }
+
+      const upstream = await fetch(
+        `https://drive.google.com/uc?export=download&id=${encodeURIComponent(id)}`,
+        {
+          redirect: 'follow',
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (compatible; BibliotecaSanJose/1.0)',
+          },
+        }
+      );
+
+      if (!upstream.ok) {
+        return res.status(upstream.status).json({ error: 'No se pudo obtener el archivo desde Google Drive.' });
+      }
+
+      const arrayBuffer = await upstream.arrayBuffer();
+      const buffer = Buffer.from(arrayBuffer);
+      const isPdf = fileName.toLowerCase().endsWith('.pdf');
+      res.setHeader('Content-Type', isPdf ? 'application/pdf' : upstream.headers.get('content-type') || 'application/octet-stream');
+      res.setHeader('Content-Length', String(buffer.length));
+      res.setHeader(
+        'Content-Disposition',
+        `${asDownload ? 'attachment' : 'inline'}; filename*=UTF-8''${encodeURIComponent(fileName)}`
+      );
+      res.send(buffer);
+    } catch (error: any) {
+      console.error('Drive file proxy error:', error);
+      res.status(500).json({ error: error?.message || 'Error al transmitir el archivo desde Google Drive.' });
     }
   });
 

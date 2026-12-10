@@ -13,6 +13,9 @@ export interface CatalogItem {
   timestamp: number;
   folderPath: string[];
   megaUrl: string;
+  source?: 'mega' | 'drive';
+  driveUrl?: string;
+  lastModified?: string;
 }
 
 export interface FacetCount {

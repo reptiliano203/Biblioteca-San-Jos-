@@ -4,12 +4,32 @@ import { PDFDocument, StandardFonts, rgb, degrees } from 'pdf-lib';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
+import type { CatalogItem } from '../types';
 import { fetchMegaFileBytesClient } from './megaClient';
 
 export { pdfjsLib };
 
 export async function fetchMegaPdfBytes(nodeId: string, megaUrl: string): Promise<Uint8Array> {
   return fetchMegaFileBytesClient(nodeId, megaUrl);
+}
+
+export async function fetchCatalogItemPdfBytes(item: CatalogItem): Promise<Uint8Array> {
+  if (item.source === 'drive') {
+    const params = new URLSearchParams({
+      id: item.id,
+      name: item.name,
+    });
+    const res = await fetch(`/api/drive/file?${params.toString()}`);
+    if (!res.ok) {
+      const errData = await res.json().catch(() => null);
+      throw new Error(
+        errData?.error || 'No se pudo descargar el PDF desde Google Drive (puede exceder el límite de transferencia).'
+      );
+    }
+    const buf = await res.arrayBuffer();
+    return new Uint8Array(buf);
+  }
+  return fetchMegaFileBytesClient(item.id, item.megaUrl);
 }
 
 export async function extractPdfTextFromBytes(
