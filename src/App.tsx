@@ -332,7 +332,7 @@ export default function App() {
 
       {section === 'coro' && (
         <CatalogSearchView
-          title="Coro"
+          title="Buscador"
           subtitleLoading="Conectando con el archivo musical en Google Drive"
           searchPlaceholder="Buscar cantos, partituras, salmos, tiempos litúrgicos (Adviento, Cuaresma, Pascua, Taizé, Gabaráin)..."
           loadingTitle="Indexando repertorio del Coro desde Google Drive..."
