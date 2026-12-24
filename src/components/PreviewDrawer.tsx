@@ -26,6 +26,7 @@ import {
   type DownloadProgress,
 } from '../utils/megaClient';
 import {
+  PDFJS_BASE_OPTIONS,
   destroyPdfProxy,
   fetchMegaPdfBytes,
   getCachedPdfBytesForItem,
@@ -42,6 +43,8 @@ interface PreviewDrawerProps {
 type PdfViewMode = 'canvas' | 'text';
 
 const PDF_MODE_KEY = 'bsj_pdf_view_mode_v1';
+const DIRECT_FETCH_THRESHOLD_BYTES = 6 * 1024 * 1024; // <= 6 MB downloads faster in 1 single request
+const RANGE_CHUNK_SIZE_BYTES = 524288; // 512 KB chunks for > 6 MB PDFs (8x fewer round-trips, well under Vercel 2 MB cap)
 
 export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
   item,
@@ -55,7 +58,7 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
   const [numPages, setNumPages] = useState(0);
   const [currentPage, setCurrentPage] = useState(1);
-  const [scale, setScale] = useState(1.2);
+  const [scale, setScale] = useState(1.15);
   const [loading, setLoading] = useState(false);
   const [renderingPage, setRenderingPage] = useState(false);
   const [progress, setProgress] = useState<DownloadProgress | null>(null);
@@ -119,7 +122,7 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
     setMediaObjectUrl('');
   }, [item, retryToken]);
 
-  // Load Mega PDFs fast with pdf.js HTTP 206 Range streaming (instant Page 1!) + fallback to megajs bytes
+  // Hybrid fast loader: 1-shot cached fetch for <= 6 MB PDFs, 512 KB HTTP 206 Range streaming for large PDFs
   useEffect(() => {
     if (!item || isDrive) return;
     if (!isPdf && !isAudio && !isImage) return;
@@ -130,51 +133,50 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
     let loadedDoc: pdfjsLib.PDFDocumentProxy | null = null;
     let loadingTask: pdfjsLib.PDFDocumentLoadingTask | null = null;
 
+    const openPdfFromBytes = async (bytes: Uint8Array) => {
+      setPdfBytes(bytes);
+      loadingTask = pdfjsLib.getDocument({ ...PDFJS_BASE_OPTIONS, data: bytes.slice() });
+      const doc = await loadingTask.promise;
+      if (cancelled) {
+        await destroyPdfProxy(doc, loadingTask);
+        return;
+      }
+      loadedDoc = doc;
+      setPdfDoc(doc);
+      setNumPages(doc.numPages);
+    };
+
     (async () => {
       setLoading(true);
       setError('');
 
       if (isPdf) {
-        // 1. Instant RAM cache hit
+        // 1. Instant RAM cache hit (0 ms)
         const cached = getCachedPdfBytesForItem(item);
         if (cached) {
           try {
-            setPdfBytes(cached);
-            loadingTask = pdfjsLib.getDocument({ data: cached.slice() });
-            const doc = await loadingTask.promise;
-            if (cancelled) {
-              await destroyPdfProxy(doc, loadingTask);
-              return;
-            }
-            loadedDoc = doc;
-            setPdfDoc(doc);
-            setNumPages(doc.numPages);
-            setLoading(false);
+            await openPdfFromBytes(cached);
+            if (!cancelled) setLoading(false);
             return;
           } catch {
-            // Fall through to fresh stream/download if cached bytes were invalid
+            if (loadingTask) {
+              await destroyPdfProxy(loadedDoc, loadingTask);
+              loadingTask = null;
+              loadedDoc = null;
+            }
           }
         }
 
-        // 2. Fast progressive Range streaming via pdf.js (64 KB chunks — even 300 MB books open Page 1 quickly!)
-        const streamUrl = buildMegaStreamUrl(item);
-        try {
-          const headRes = await fetch(streamUrl, {
-            method: 'HEAD',
-            signal: abortController.signal,
-          });
-          if (cancelled) return;
+        const preferRangeStream = item.size > DIRECT_FETCH_THRESHOLD_BYTES;
 
-          const ct = (headRes.headers.get('content-type') || '').toLowerCase();
-          if (headRes.status === 429) {
-            throw new Error(
-              'Mega alcanzó temporalmente el límite de transferencia. Intenta en unos minutos.'
-            );
-          }
-          if (headRes.ok && !ct.includes('text/html')) {
+        // 2. Large PDFs (> 6 MB): jump straight into 512 KB Range streaming (no wasted HEAD round-trip!)
+        if (preferRangeStream) {
+          const streamUrl = buildMegaStreamUrl(item);
+          try {
             loadingTask = pdfjsLib.getDocument({
+              ...PDFJS_BASE_OPTIONS,
               url: streamUrl,
-              rangeChunkSize: 65536,
+              rangeChunkSize: RANGE_CHUNK_SIZE_BYTES,
               disableAutoFetch: true,
               disableStream: true,
             });
@@ -188,23 +190,23 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
             setNumPages(doc.numPages);
             setLoading(false);
             return;
+          } catch (err: any) {
+            if (cancelled || err?.name === 'AbortError') return;
+            if (loadingTask) {
+              await destroyPdfProxy(loadedDoc, loadingTask);
+              loadingTask = null;
+              loadedDoc = null;
+            }
+            if (String(err?.message || '').includes('límite de transferencia')) {
+              setError(err.message);
+              setLoading(false);
+              return;
+            }
+            // Fall through to direct browser megajs download with progress bar
           }
-        } catch (err: any) {
-          if (cancelled || err?.name === 'AbortError') return;
-          if (String(err?.message || '').includes('límite de transferencia')) {
-            setError(err.message);
-            setLoading(false);
-            return;
-          }
-          if (loadingTask) {
-            await destroyPdfProxy(loadedDoc, loadingTask);
-            loadingTask = null;
-            loadedDoc = null;
-          }
-          // Fall through to direct megajs download
         }
 
-        // 3. Fallback: direct browser megajs download with progress & zero folder reload
+        // 3. Normal PDFs (<= 6 MB) or fallback: single fast request + LRU cache + live progress
         setProgress({ loaded: 0, total: item.size || 0, percent: 0 });
         try {
           const bytes = await fetchMegaPdfBytes(item.id, item.megaUrl, {
@@ -216,17 +218,7 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
             },
           });
           if (cancelled) return;
-          setPdfBytes(bytes);
-
-          loadingTask = pdfjsLib.getDocument({ data: bytes.slice() });
-          const doc = await loadingTask.promise;
-          if (cancelled) {
-            await destroyPdfProxy(doc, loadingTask);
-            return;
-          }
-          loadedDoc = doc;
-          setPdfDoc(doc);
-          setNumPages(doc.numPages);
+          await openPdfFromBytes(bytes);
         } catch (err: any) {
           if (!cancelled && err?.name !== 'AbortError') {
             setError(err?.message || 'No se pudo cargar la vista previa.');
@@ -239,23 +231,6 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
 
       // Audio or Image preview
       const streamUrl = buildMegaStreamUrl(item);
-      try {
-        const headRes = await fetch(streamUrl, {
-          method: 'HEAD',
-          signal: abortController.signal,
-        });
-        if (cancelled) return;
-        const ct = (headRes.headers.get('content-type') || '').toLowerCase();
-        if (headRes.ok && !ct.includes('text/html')) {
-          setMediaObjectUrl(streamUrl);
-          setLoading(false);
-          return;
-        }
-      } catch (err: any) {
-        if (cancelled || err?.name === 'AbortError') return;
-      }
-
-      setProgress({ loaded: 0, total: item.size || 0, percent: 0 });
       try {
         const bytes = await fetchMegaFileBytesClient(item.id, item.megaUrl, {
           megaKey: item.megaKey,
@@ -283,7 +258,8 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
         setMediaObjectUrl(createdBlobUrl);
       } catch (err: any) {
         if (!cancelled && err?.name !== 'AbortError') {
-          setError(err?.message || 'No se pudo cargar la vista previa.');
+          // Last-ditch direct stream src for audio/image
+          setMediaObjectUrl(streamUrl);
         }
       } finally {
         if (!cancelled) setLoading(false);
@@ -334,7 +310,7 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
           const ctx = canvas.getContext('2d');
           if (!ctx) return;
 
-          const dpr = Math.min(window.devicePixelRatio || 1, 2);
+          const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
           canvas.width = Math.floor(viewport.width * dpr);
           canvas.height = Math.floor(viewport.height * dpr);
           canvas.style.width = `${Math.floor(viewport.width)}px`;

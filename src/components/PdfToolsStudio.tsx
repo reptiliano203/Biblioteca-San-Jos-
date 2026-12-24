@@ -21,6 +21,7 @@ import { PDFDocument } from 'pdf-lib';
 import type { CatalogItem } from '../types';
 import { formatBytes, normalizeText, triggerBytesDownload, triggerTextDownload } from '../utils/citationUtils';
 import {
+  PDFJS_BASE_OPTIONS,
   destroyPdfProxy,
   extractPagesFromPdf,
   extractPdfTextFromBytes,
@@ -165,7 +166,7 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
     try {
       const copy = new Uint8Array(loaded.bytes.byteLength);
       copy.set(loaded.bytes);
-      loadingTask = pdfjsLib.getDocument({ data: copy });
+      loadingTask = pdfjsLib.getDocument({ ...PDFJS_BASE_OPTIONS, data: copy });
       pdf = await loadingTask.promise;
       if (thumbJobRef.current !== jobId) {
         await destroyPdfProxy(pdf, loadingTask);
@@ -431,7 +432,7 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
     try {
       const copy = new Uint8Array(activePdf.bytes.byteLength);
       copy.set(activePdf.bytes);
-      loadingTask = pdfjsLib.getDocument({ data: copy });
+      loadingTask = pdfjsLib.getDocument({ ...PDFJS_BASE_OPTIONS, data: copy });
       doc = await loadingTask.promise;
       const safePage = Math.max(1, Math.min(doc.numPages, exportPngPage));
       const dataUrl = await renderPdfPageToDataUrl(doc, safePage, 2.0);

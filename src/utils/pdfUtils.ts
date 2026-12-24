@@ -14,6 +14,13 @@ import {
 export { pdfjsLib };
 export type { DownloadProgress };
 
+export const PDFJS_BASE_OPTIONS = {
+  standardFontDataUrl: '/pdfjs/standard_fonts/',
+  useSystemFonts: false,
+  isEvalSupported: false,
+  verbosity: pdfjsLib.VerbosityLevel.ERRORS,
+};
+
 // In-memory LRU cache to share downloaded PDF bytes across Preview, Citations, and PDF Tools
 const MAX_CACHED_BYTES = 48 * 1024 * 1024; // 48 MB budget
 const pdfBytesCache = new Map<string, Uint8Array>();
@@ -169,7 +176,7 @@ export async function extractPdfTextFromBytes(
 ): Promise<{ text: string; numPages: number; pagesExtracted: number }> {
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
-  const loadingTask = pdfjsLib.getDocument({ data: copy });
+  const loadingTask = pdfjsLib.getDocument({ ...PDFJS_BASE_OPTIONS, data: copy });
   const pdf = await loadingTask.promise;
   try {
     const numPages = pdf.numPages;

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import {
   Quote,
   Download,
@@ -29,10 +29,16 @@ import {
   writeCatalogCache,
 } from './utils/catalogCache';
 import { cachePdfBytesForItem } from './utils/pdfUtils';
-import { CitationModal } from './components/CitationModal';
 import { PreviewDrawer } from './components/PreviewDrawer';
-import { PdfToolsStudio } from './components/PdfToolsStudio';
 import { CatalogSearchView } from './components/CatalogSearchView';
+import { OpeningBookSplash } from './components/OpeningBookSplash';
+
+const CitationModal = lazy(() =>
+  import('./components/CitationModal').then((m) => ({ default: m.CitationModal }))
+);
+const PdfToolsStudio = lazy(() =>
+  import('./components/PdfToolsStudio').then((m) => ({ default: m.PdfToolsStudio }))
+);
 
 const DEFAULT_DRIVE_URL =
   'https://drive.google.com/drive/folders/1UOebmXCpCdayOq8pn8jT4vn16F7RZmX1';
@@ -47,12 +53,6 @@ type AppSection = 'catalog' | 'coro' | 'pdf' | 'citations';
 export default function App() {
   const [section, setSection] = useState<AppSection>('catalog');
   const [backdropFailed, setBackdropFailed] = useState(false);
-  const [showIntro, setShowIntro] = useState(true);
-
-  useEffect(() => {
-    const timer = setTimeout(() => setShowIntro(false), 780);
-    return () => clearTimeout(timer);
-  }, []);
 
   // Mega.nz Books Catalog state
   const [megaUrl, setMegaUrl] = useState(DEFAULT_MEGA_URL);
@@ -274,17 +274,7 @@ export default function App() {
 
   return (
     <div className="bsj-page-enter relative flex min-h-screen flex-col text-[#1C1612]">
-      {showIntro && (
-        <div
-          aria-hidden="true"
-          className="bsj-intro-overlay pointer-events-none fixed inset-0 z-[100] flex flex-col items-center justify-center bg-[#231710]"
-        >
-          <span className="bsj-intro-wordmark font-serif text-2xl font-semibold tracking-tight text-[#FAF6EE] sm:text-3xl">
-            Biblioteca San José
-          </span>
-          <span className="bsj-intro-rule mt-3 h-px w-28 bg-[#D4AF6A]" />
-        </div>
-      )}
+      <OpeningBookSplash />
 
       {/* Fixed atmospheric background of classic bookshelves */}
       <div aria-hidden="true" className="library-backdrop-layer pointer-events-none fixed inset-0 -z-10 overflow-hidden">
@@ -438,12 +428,20 @@ export default function App() {
         )}
 
         {section === 'pdf' && (
-          <PdfToolsStudio
-            catalogItems={catalog?.items || []}
-            choirItems={driveCatalog?.items || []}
-            incomingItem={pdfPrefillItem}
-            incomingBytes={pdfPrefillBytes}
-          />
+          <Suspense
+            fallback={
+              <div className="mx-auto max-w-[1100px] px-4 py-16 text-center text-sm text-[#6B5D50]">
+                Cargando herramientas PDF...
+              </div>
+            }
+          >
+            <PdfToolsStudio
+              catalogItems={catalog?.items || []}
+              choirItems={driveCatalog?.items || []}
+              incomingItem={pdfPrefillItem}
+              incomingBytes={pdfPrefillBytes}
+            />
+          </Suspense>
         )}
 
         {section === 'citations' && (
@@ -703,12 +701,16 @@ export default function App() {
       )}
 
       {/* Overlays */}
-      <CitationModal
-        item={citeItem}
-        onClose={() => setCiteItem(null)}
-        onSaveCitation={handleSaveCitation}
-        savedIds={savedCitationIds}
-      />
+      {citeItem && (
+        <Suspense fallback={null}>
+          <CitationModal
+            item={citeItem}
+            onClose={() => setCiteItem(null)}
+            onSaveCitation={handleSaveCitation}
+            savedIds={savedCitationIds}
+          />
+        </Suspense>
+      )}
 
       <PreviewDrawer
         item={previewItem}

@@ -1,4 +1,4 @@
-import React, { useDeferredValue, useEffect, useMemo, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Search,
   Eye,
@@ -96,6 +96,23 @@ export const CatalogSearchView: React.FC<CatalogSearchViewProps> = ({
   const [page, setPage] = useState(1);
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
   const [heroImgFailed, setHeroImgFailed] = useState(false);
+  const hoverWarmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const scheduleWarm = (item: CatalogItem) => {
+    if (hoverWarmTimerRef.current) clearTimeout(hoverWarmTimerRef.current);
+    hoverWarmTimerRef.current = setTimeout(() => {
+      warmMegaStreamNode(item);
+    }, 120);
+  };
+
+  const cancelWarm = () => {
+    if (hoverWarmTimerRef.current) {
+      clearTimeout(hoverWarmTimerRef.current);
+      hoverWarmTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => cancelWarm, []);
   const [viewMode, setViewMode] = useState<ViewMode>(() => {
     try {
       const saved = localStorage.getItem(VIEW_MODE_KEY);
@@ -553,7 +570,8 @@ export const CatalogSearchView: React.FC<CatalogSearchViewProps> = ({
                   return (
                     <article
                       key={item.id}
-                      onMouseEnter={() => warmMegaStreamNode(item)}
+                      onMouseEnter={() => scheduleWarm(item)}
+                      onMouseLeave={cancelWarm}
                       className="flex flex-col overflow-hidden rounded-lg border border-[#D8CBB4] bg-[#FFFDF8] transition-shadow hover:shadow-md"
                     >
                       <div className="h-1.5 w-full" style={{ backgroundColor: coverColor }} />
@@ -638,7 +656,8 @@ export const CatalogSearchView: React.FC<CatalogSearchViewProps> = ({
                   return (
                     <article
                       key={item.id}
-                      onMouseEnter={() => warmMegaStreamNode(item)}
+                      onMouseEnter={() => scheduleWarm(item)}
+                      onMouseLeave={cancelWarm}
                       className="flex items-center justify-between gap-3 px-4 py-2.5 transition-colors hover:bg-[#FAF5EA]/80"
                     >
                       <div className="min-w-0 flex-1">
