@@ -374,20 +374,15 @@ export default function App() {
         {section === 'catalog' && (
           <CatalogSearchView
             title="Buscador"
-            eyebrow="Fondo Académico"
             heroImageSrc={LIBRARY_HERO_IMG}
-            heroImageAlt="Mesa de lectura en madera de nogal con libros académicos abiertos y lámpara de latón"
-            heroDescription="Explora tratados de teología, filosofía, Sagrada Escritura y fuentes clásicas con previsualización inmediata, citas y herramientas PDF."
-            modeIcon="book"
-            subtitleLoading="Conectando con el repositorio digital de Mega.nz"
-            searchPlaceholder="Buscar por título, autor, tema, género, editorial (Herder, Gredos, BAC, Schmaus, Trinidad)..."
-            loadingTitle="Descifrando catálogo completo desde Mega.nz..."
-            loadingSubtitle="Indexando carpetas, temas, géneros y colecciones editoriales."
-            errorTitle="No se pudo cargar la carpeta de Mega"
-            facultyLabel="Colección / Facultad"
+            heroImageAlt="Libros académicos abiertos"
+            searchPlaceholder="Buscar título, autor, tema, editorial..."
+            loadingTitle="Cargando librería..."
+            errorTitle="No se pudo cargar la librería"
+            facultyLabel="Colección"
             topicLabel="Temas"
             genreLabel="Géneros"
-            publisherLabel="Editorial / Colección"
+            publisherLabel="Editorial"
             catalog={catalog}
             loading={loadingCatalog}
             error={catalogError}
@@ -403,20 +398,15 @@ export default function App() {
         {section === 'coro' && (
           <CatalogSearchView
             title="Buscador"
-            eyebrow="Archivo Musical y Litúrgico"
             heroImageSrc={CHOIR_HERO_IMG}
-            heroImageAlt="Partituras corales y litúrgicas abiertas sobre un facistol de madera en un coro histórico"
-            heroDescription="Consulta partituras, salmos responsoriales, esquemas por tiempo litúrgico y cantos polifónicos listos para ensayar, citar o imprimir."
-            modeIcon="music"
-            subtitleLoading="Conectando con el archivo musical en Google Drive"
-            searchPlaceholder="Buscar cantos, partituras, salmos, tiempos litúrgicos (Adviento, Cuaresma, Pascua, Taizé, Gabaráin)..."
-            loadingTitle="Indexando repertorio del Coro desde Google Drive..."
-            loadingSubtitle="Recorriendo carpetas de tiempos litúrgicos, salmos, graduales y partituras."
-            errorTitle="No se pudo cargar la carpeta de Google Drive"
-            facultyLabel="Carpeta / Sección"
-            topicLabel="Tiempo / Tema litúrgico"
-            genreLabel="Género / Recurso"
-            publisherLabel="Autor / Colección"
+            heroImageAlt="Partituras corales"
+            searchPlaceholder="Buscar canto, partitura, salmo, tiempo..."
+            loadingTitle="Cargando repertorio..."
+            errorTitle="No se pudo cargar el coro"
+            facultyLabel="Carpeta"
+            topicLabel="Tema litúrgico"
+            genreLabel="Género"
+            publisherLabel="Autor"
             catalog={driveCatalog}
             loading={loadingDrive}
             error={driveError}
@@ -440,16 +430,10 @@ export default function App() {
 
         {section === 'citations' && (
           <main className="mx-auto max-w-[1100px] px-4 py-8 sm:px-6">
-            <div className="mb-6 flex flex-wrap items-end justify-between gap-4 rounded-xl border border-[#D8CBB4] bg-[#FFFDF8]/95 px-6 py-5 shadow-xs">
-              <div>
-                <p className="text-xs font-medium text-[#7C2D12]">Referencias guardadas</p>
-                <h1 className="mt-1 text-3xl font-semibold tracking-tight text-[#1C1612]">
-                  Bibliografía y citas
-                </h1>
-                <p className="mt-1 text-sm text-[#6B5D50]">
-                  Reúne todas tus referencias académicas en formato APA, MLA, Chicago, ISO 690 o BibTeX para copiarlas o exportarlas.
-                </p>
-              </div>
+            <div className="mb-5 flex flex-wrap items-center justify-between gap-4 rounded-xl border border-[#D8CBB4] bg-[#FFFDF8]/95 px-5 py-4 shadow-xs">
+              <h1 className="text-2xl font-semibold tracking-tight text-[#1C1612]">
+                Mis Citas
+              </h1>
 
               <div className="flex flex-wrap items-center gap-2">
                 <div className="flex items-center gap-1 rounded-md bg-[#EFE7D7] p-1">
@@ -508,12 +492,9 @@ export default function App() {
             {savedCitations.length === 0 ? (
               <div className="rounded-xl border border-dashed border-[#CBB99B] bg-[#FFFDF8]/95 p-12 text-center shadow-xs">
                 <Quote className="mx-auto h-8 w-8 text-[#8C7B6B]" />
-                <h2 className="mt-3 text-lg font-semibold text-[#1C1612]">
-                  Aún no has guardado citas
+                <h2 className="mt-3 text-base font-semibold text-[#1C1612]">
+                  Aún no hay citas guardadas
                 </h2>
-                <p className="mt-1 text-sm text-[#6B5D50]">
-                  Pulsa «Citar» en cualquier documento de la librería o del coro para añadirlo a tu bibliografía.
-                </p>
                 <button
                   type="button"
                   onClick={() => setSection('catalog')}
@@ -561,11 +542,13 @@ export default function App() {
         )}
       </div>
 
-      {/* Quiet institutional footer */}
+      {/* Footer */}
       <footer className="mt-10 border-t border-[#D8CBB4]/80 bg-[#231710]/92 text-[#D8CBB9]">
-        <div className="mx-auto flex max-w-[1400px] flex-wrap items-center justify-between gap-3 px-4 py-4 text-xs sm:px-6">
-          <span className="font-serif text-sm text-[#FAF6EE]">Biblioteca San José</span>
-          <span>Archivo académico y repertorio coral litúrgico</span>
+        <div className="mx-auto flex max-w-[1400px] items-center justify-center px-4 py-4 sm:px-6">
+          <span className="inline-flex items-baseline gap-1.5 font-serif text-sm text-[#FAF6EE]">
+            Biblioteca San José
+            <span className="font-sans text-[11px] font-normal text-[#C9BAA6]">by Δ</span>
+          </span>
         </div>
       </footer>
 

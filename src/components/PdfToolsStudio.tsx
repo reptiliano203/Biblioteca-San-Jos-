@@ -462,16 +462,10 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
 
   return (
     <div className="mx-auto max-w-[1360px] px-4 py-8 sm:px-6">
-      <div className="mb-6 flex flex-wrap items-end justify-between gap-4 rounded-xl border border-[#D8CBB4] bg-[#FFFDF8]/95 px-6 py-5 shadow-xs">
-        <div>
-          <p className="text-xs font-medium text-[#7C2D12]">Taller documental en el navegador</p>
-          <h1 className="mt-1 text-3xl font-semibold tracking-tight text-[#1C1612]">
-            Herramientas PDF
-          </h1>
-          <p className="mt-1 text-sm text-[#6B5D50]">
-            Edita libros de la librería, partituras del coro o documentos propios sin subirlos a terceros.
-          </p>
-        </div>
+      <div className="mb-5 flex flex-wrap items-center justify-between gap-4 rounded-xl border border-[#D8CBB4] bg-[#FFFDF8]/95 px-5 py-4 shadow-xs">
+        <h1 className="text-2xl font-semibold tracking-tight text-[#1C1612]">
+          Herramientas PDF
+        </h1>
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"

@@ -137,10 +137,7 @@ export const CitationModal: React.FC<CitationModalProps> = ({
       <div className="w-full max-w-2xl rounded-lg border border-[#D8CBB4] bg-[#FFFDF8] shadow-2xl">
         <div className="flex items-start justify-between gap-4 border-b border-[#E4DAC8] px-6 py-4">
           <div className="min-w-0">
-            <p className="text-xs font-medium text-[#6B5D50]">
-              Generador de citas bibliográficas · {item.source === 'drive' ? 'Coro' : 'Librería'}
-            </p>
-            <h2 id="citation-modal-title" className="mt-0.5 truncate text-xl font-semibold text-[#1C1612]">
+            <h2 id="citation-modal-title" className="truncate text-lg font-semibold text-[#1C1612]">
               {meta.title}
             </h2>
           </div>
