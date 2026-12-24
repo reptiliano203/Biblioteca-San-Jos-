@@ -4,22 +4,39 @@
   --font-serif: "Fraunces", Georgia, serif;
   --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
   --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-parchment: #f6f1e7;
+  --color-paper: #fffdf8;
+  --color-parchment-border: #e4dac8;
+  --color-walnut: #231710;
+  --color-walnut-soft: #312117;
+  --color-brass: #b48a3e;
+  --color-brass-light: #d4af6a;
+  --color-burgundy: #7c2d12;
+  --color-burgundy-dark: #5f210c;
+  --color-ink: #1c1612;
+  --color-sepia: #6b5d50;
 }
 
 @layer base {
   body {
     font-family: var(--font-sans);
-    background-color: #fcfcfb;
-    color: #111827;
+    background-color: #f6f1e7;
+    color: #1c1612;
   }
 
   h1, h2, .font-display {
     font-family: var(--font-serif);
+    text-wrap: balance;
   }
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+.library-backdrop-layer {
+  background-color: #2c1e15;
 }
 
 @media (prefers-reduced-motion: reduce) {

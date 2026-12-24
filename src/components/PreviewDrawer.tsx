@@ -19,6 +19,7 @@ import type { CatalogItem } from '../types';
 import { formatBytes } from '../utils/citationUtils';
 import { downloadMegaFileToDisk, fetchMegaFileBytesClient } from '../utils/megaClient';
 import {
+  destroyPdfProxy,
   fetchMegaPdfBytes,
   pdfjsLib,
 } from '../utils/pdfUtils';
@@ -58,6 +59,15 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
 
   useEffect(() => {
     if (!item) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [item, onClose]);
+
+  useEffect(() => {
+    if (!item) return;
     setPdfBytes(null);
     setPdfDoc(null);
     setNumPages(0);
@@ -72,6 +82,8 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
 
     let cancelled = false;
     let createdBlobUrl = '';
+    let loadedDoc: pdfjsLib.PDFDocumentProxy | null = null;
+    let loadingTask: pdfjsLib.PDFDocumentLoadingTask | null = null;
 
     (async () => {
       setLoading(true);
@@ -83,8 +95,13 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
 
           const copy = new Uint8Array(bytes.byteLength);
           copy.set(bytes);
-          const doc = await pdfjsLib.getDocument({ data: copy }).promise;
-          if (cancelled) return;
+          loadingTask = pdfjsLib.getDocument({ data: copy });
+          const doc = await loadingTask.promise;
+          if (cancelled) {
+            await destroyPdfProxy(doc, loadingTask);
+            return;
+          }
+          loadedDoc = doc;
           setPdfDoc(doc);
           setNumPages(doc.numPages);
         } else if (isAudio || isImage) {
@@ -92,7 +109,17 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
           if (cancelled) return;
           const copy = new Uint8Array(bytes.byteLength);
           copy.set(bytes);
-          const mime = isAudio ? 'audio/mpeg' : ext === 'png' ? 'image/png' : 'image/jpeg';
+          const mime = isAudio
+            ? ext === 'wav'
+              ? 'audio/wav'
+              : ext === 'ogg'
+                ? 'audio/ogg'
+                : 'audio/mpeg'
+            : ext === 'png'
+              ? 'image/png'
+              : ext === 'webp'
+                ? 'image/webp'
+                : 'image/jpeg';
           createdBlobUrl = URL.createObjectURL(new Blob([copy.buffer], { type: mime }));
           setMediaObjectUrl(createdBlobUrl);
         }
@@ -107,6 +134,9 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
 
     return () => {
       cancelled = true;
+      if (loadedDoc || loadingTask) {
+        void destroyPdfProxy(loadedDoc, loadingTask);
+      }
       if (createdBlobUrl) {
         URL.revokeObjectURL(createdBlobUrl);
       }
@@ -123,7 +153,6 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
         const page = await pdfDoc.getPage(currentPage);
         if (cancelled) return;
 
-        // Extract text for current page
         const content = await page.getTextContent();
         if (!cancelled) {
           const textStr = content.items
@@ -132,7 +161,10 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
             .join(' ')
             .replace(/\s+/g, ' ')
             .trim();
-          setPageText(textStr || '(Esta página no contiene capa de texto seleccionable; puede ser un escaneo de imagen.)');
+          setPageText(
+            textStr ||
+              '(Esta página no contiene capa de texto seleccionable; puede ser un escaneo de imagen.)'
+          );
         }
 
         if (viewMode === 'canvas' && canvasRef.current) {
@@ -198,25 +230,33 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex justify-end bg-black/40 backdrop-blur-[2px]"
+      className="fixed inset-0 z-50 flex justify-end bg-[#1C120B]/55 backdrop-blur-[2px]"
       role="dialog"
       aria-modal="true"
       aria-label="Previsualización de documento"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
     >
-      <div className="flex h-full w-full max-w-5xl flex-col border-l border-stone-200 bg-[#FCFCFB] shadow-2xl">
+      <div className="flex h-full w-full max-w-5xl flex-col border-l border-[#D8CBB4] bg-[#F6F1E7] shadow-2xl">
         {/* Top bar */}
-        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-stone-200 bg-white px-6 py-4">
+        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#E4DAC8] bg-[#FFFDF8] px-6 py-4">
           <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-2 text-xs text-stone-500">
-              <span>{item.topic}</span>
+            <div className="flex flex-wrap items-center gap-2 text-xs text-[#6B5D50]">
+              <span className="font-medium text-[#7C2D12]">{item.topic}</span>
               <span aria-hidden="true">·</span>
               <span>{item.genre}</span>
               <span aria-hidden="true">·</span>
               <span className="font-mono tabular-nums">
-                {item.extension.toUpperCase()} · {formatBytes(item.size)}
+                {item.extension.toUpperCase()}
+                {item.size > 0
+                  ? ` · ${formatBytes(item.size)}`
+                  : item.lastModified
+                    ? ` · ${item.lastModified}`
+                    : ''}
               </span>
             </div>
-            <h2 className="mt-1 truncate text-xl font-semibold text-stone-900">
+            <h2 className="mt-1 truncate text-xl font-semibold text-[#1C1612]">
               {item.cleanTitle}
             </h2>
           </div>
@@ -225,7 +265,7 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
             <button
               type="button"
               onClick={() => onOpenCite(item)}
-              className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-stone-200 bg-white px-3 py-2 text-xs font-medium text-stone-700 hover:bg-stone-50"
+              className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-[#D8CBB4] bg-[#FFFDF8] px-3 py-2 text-xs font-medium text-[#3D3127] hover:bg-[#F3EBDC]"
             >
               <Quote className="h-3.5 w-3.5" />
               Citar
@@ -234,7 +274,7 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
               <button
                 type="button"
                 onClick={() => onSendToPdfTools(item, pdfBytes || undefined)}
-                className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-stone-200 bg-white px-3 py-2 text-xs font-medium text-stone-700 hover:bg-stone-50"
+                className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-[#D8CBB4] bg-[#FFFDF8] px-3 py-2 text-xs font-medium text-[#3D3127] hover:bg-[#F3EBDC]"
               >
                 <Wrench className="h-3.5 w-3.5" />
                 Herramientas PDF
@@ -244,7 +284,7 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
               type="button"
               disabled={downloading}
               onClick={handleDirectDownload}
-              className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md bg-[#1E3A8A] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#172D6B] disabled:opacity-60"
+              className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md bg-[#7C2D12] px-3.5 py-2 text-xs font-medium text-[#FFFDF8] hover:bg-[#5F210C] disabled:opacity-60"
             >
               {downloading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
               {downloading ? 'Descargando...' : 'Descargar'}
@@ -252,7 +292,7 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="flex h-9 w-9 items-center justify-center rounded-md text-stone-500 hover:bg-stone-100 hover:text-stone-900"
+              className="flex h-9 w-9 items-center justify-center rounded-md text-[#6B5D50] hover:bg-[#EFE7D7] hover:text-[#1C1612]"
               aria-label="Cerrar previsualización"
             >
               <X className="h-5 w-5" />
@@ -262,13 +302,13 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
 
         {/* Sub-toolbar for PDF controls (Mega local canvas) */}
         {!isDrive && isPdf && !loading && !error && pdfDoc && (
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-stone-200 bg-stone-50 px-6 py-2.5">
-            <div className="flex items-center gap-1 rounded-md bg-stone-200/70 p-0.5">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E4DAC8] bg-[#EFE7D7]/70 px-6 py-2.5">
+            <div className="flex items-center gap-1 rounded-md bg-[#E4DAC8]/80 p-0.5">
               <button
                 type="button"
                 onClick={() => setViewMode('canvas')}
                 className={`whitespace-nowrap shrink-0 rounded px-3 py-1 text-xs font-medium transition-colors ${
-                  viewMode === 'canvas' ? 'bg-white text-stone-900 shadow-xs' : 'text-stone-600 hover:text-stone-900'
+                  viewMode === 'canvas' ? 'bg-[#FFFDF8] text-[#1C1612] shadow-xs' : 'text-[#6B5D50] hover:text-[#1C1612]'
                 }`}
               >
                 Vista de página
@@ -277,7 +317,7 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
                 type="button"
                 onClick={() => setViewMode('text')}
                 className={`whitespace-nowrap shrink-0 rounded px-3 py-1 text-xs font-medium transition-colors ${
-                  viewMode === 'text' ? 'bg-white text-stone-900 shadow-xs' : 'text-stone-600 hover:text-stone-900'
+                  viewMode === 'text' ? 'bg-[#FFFDF8] text-[#1C1612] shadow-xs' : 'text-[#6B5D50] hover:text-[#1C1612]'
                 }`}
               >
                 Texto de la página
@@ -289,12 +329,12 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
                 type="button"
                 disabled={currentPage <= 1}
                 onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
-                className="flex h-8 w-8 items-center justify-center rounded border border-stone-200 bg-white text-stone-700 hover:bg-stone-100 disabled:opacity-40"
+                className="flex h-8 w-8 items-center justify-center rounded border border-[#D8CBB4] bg-[#FFFDF8] text-[#3D3127] hover:bg-[#F3EBDC] disabled:opacity-40"
                 aria-label="Página anterior"
               >
                 <ChevronLeft className="h-4 w-4" />
               </button>
-              <div className="flex items-center gap-1.5 text-xs text-stone-700">
+              <div className="flex items-center gap-1.5 text-xs text-[#3D3127]">
                 <span>Pág.</span>
                 <input
                   type="number"
@@ -305,15 +345,15 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
                     const val = parseInt(e.target.value, 10);
                     if (val >= 1 && val <= numPages) setCurrentPage(val);
                   }}
-                  className="w-14 rounded border border-stone-300 bg-white px-2 py-1 text-center font-mono text-xs tabular-nums"
+                  className="w-14 rounded border border-[#D8CBB4] bg-[#FFFDF8] px-2 py-1 text-center font-mono text-xs tabular-nums"
                 />
-                <span className="font-mono tabular-nums text-stone-500">/ {numPages}</span>
+                <span className="font-mono tabular-nums text-[#6B5D50]">/ {numPages}</span>
               </div>
               <button
                 type="button"
                 disabled={currentPage >= numPages}
                 onClick={() => setCurrentPage((p) => Math.min(numPages, p + 1))}
-                className="flex h-8 w-8 items-center justify-center rounded border border-stone-200 bg-white text-stone-700 hover:bg-stone-100 disabled:opacity-40"
+                className="flex h-8 w-8 items-center justify-center rounded border border-[#D8CBB4] bg-[#FFFDF8] text-[#3D3127] hover:bg-[#F3EBDC] disabled:opacity-40"
                 aria-label="Página siguiente"
               >
                 <ChevronRight className="h-4 w-4" />
@@ -324,18 +364,18 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
               <button
                 type="button"
                 onClick={() => setScale((s) => Math.max(0.6, Number((s - 0.15).toFixed(2))))}
-                className="flex h-8 w-8 items-center justify-center rounded border border-stone-200 bg-white text-stone-700 hover:bg-stone-100"
+                className="flex h-8 w-8 items-center justify-center rounded border border-[#D8CBB4] bg-[#FFFDF8] text-[#3D3127] hover:bg-[#F3EBDC]"
                 aria-label="Reducir zoom"
               >
                 <ZoomOut className="h-4 w-4" />
               </button>
-              <span className="w-12 text-center font-mono text-xs tabular-nums text-stone-600">
+              <span className="w-12 text-center font-mono text-xs tabular-nums text-[#6B5D50]">
                 {Math.round(scale * 100)}%
               </span>
               <button
                 type="button"
                 onClick={() => setScale((s) => Math.min(2.4, Number((s + 0.15).toFixed(2))))}
-                className="flex h-8 w-8 items-center justify-center rounded border border-stone-200 bg-white text-stone-700 hover:bg-stone-100"
+                className="flex h-8 w-8 items-center justify-center rounded border border-[#D8CBB4] bg-[#FFFDF8] text-[#3D3127] hover:bg-[#F3EBDC]"
                 aria-label="Aumentar zoom"
               >
                 <ZoomIn className="h-4 w-4" />
@@ -345,9 +385,9 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
         )}
 
         {/* Main Viewport */}
-        <div className="flex-1 overflow-auto bg-[#F3F2EE] p-6">
+        <div className="flex-1 overflow-auto bg-[#EBE2D2] p-6">
           {isDrive ? (
-            <div className="h-full min-h-[520px] w-full overflow-hidden rounded-lg border border-stone-300 bg-white shadow-xs">
+            <div className="h-full min-h-[520px] w-full overflow-hidden rounded-lg border border-[#D8CBB4] bg-[#FFFDF8] shadow-sm">
               <iframe
                 title={`Previsualización de ${item.cleanTitle}`}
                 src={`https://drive.google.com/file/d/${encodeURIComponent(item.id)}/preview`}
@@ -357,19 +397,19 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
             </div>
           ) : isPdf ? (
             loading ? (
-              <div className="flex h-full flex-col items-center justify-center gap-3 text-stone-600">
-                <Loader2 className="h-7 w-7 animate-spin text-[#1E3A8A]" />
-                <p className="text-sm font-medium">Descifrando y cargando documento desde Mega.nz...</p>
-                <p className="font-mono text-xs tabular-nums text-stone-500">{formatBytes(item.size)}</p>
+              <div className="flex h-full flex-col items-center justify-center gap-3 text-[#4A3D32]">
+                <Loader2 className="h-7 w-7 animate-spin text-[#7C2D12]" />
+                <p className="text-sm font-medium">Descifrando y abriendo volumen desde Mega.nz...</p>
+                <p className="font-mono text-xs tabular-nums text-[#6B5D50]">{formatBytes(item.size)}</p>
               </div>
             ) : error ? (
-              <div className="mx-auto max-w-lg rounded-lg border border-red-200 bg-white p-6 text-center">
+              <div className="mx-auto max-w-lg rounded-lg border border-red-200 bg-[#FFFDF8] p-6 text-center">
                 <p className="text-sm font-medium text-red-700">{error}</p>
                 <button
                   type="button"
                   disabled={downloading}
                   onClick={handleDirectDownload}
-                  className="mt-4 inline-flex items-center gap-2 rounded-md bg-[#1E3A8A] px-4 py-2 text-xs font-medium text-white disabled:opacity-60"
+                  className="mt-4 inline-flex items-center gap-2 rounded-md bg-[#7C2D12] px-4 py-2 text-xs font-medium text-[#FFFDF8] disabled:opacity-60"
                 >
                   <Download className="h-4 w-4" />
                   Intentar descarga directa
@@ -379,36 +419,36 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
               <div className="flex justify-center">
                 <canvas
                   ref={canvasRef}
-                  className="rounded border border-stone-300 bg-white shadow-sm"
+                  className="rounded border border-[#CFC0A5] bg-white shadow-md"
                 />
               </div>
             ) : (
-              <div className="mx-auto max-w-3xl rounded-lg border border-stone-200 bg-white p-6">
-                <div className="flex items-center justify-between border-b border-stone-100 pb-3">
-                  <span className="font-mono text-xs tabular-nums text-stone-500">
+              <div className="mx-auto max-w-3xl rounded-lg border border-[#E4DAC8] bg-[#FFFDF8] p-6 shadow-xs">
+                <div className="flex items-center justify-between border-b border-[#EFE7D7] pb-3">
+                  <span className="font-mono text-xs tabular-nums text-[#6B5D50]">
                     Texto extraído · Página {currentPage} de {numPages}
                   </span>
                   <button
                     type="button"
                     onClick={handleCopyText}
-                    className="inline-flex items-center gap-1.5 rounded border border-stone-200 px-3 py-1 text-xs font-medium text-stone-700 hover:bg-stone-50"
+                    className="inline-flex items-center gap-1.5 rounded border border-[#D8CBB4] bg-[#FFFDF8] px-3 py-1 text-xs font-medium text-[#3D3127] hover:bg-[#F3EBDC]"
                   >
                     {copiedText ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
                     {copiedText ? 'Copiado' : 'Copiar texto'}
                   </button>
                 </div>
-                <p className="mt-4 whitespace-pre-wrap text-sm leading-relaxed text-stone-800">
+                <p className="mt-4 whitespace-pre-wrap text-sm leading-relaxed text-[#1C1612]">
                   {pageText}
                 </p>
               </div>
             )
           ) : isAudio ? (
-            <div className="mx-auto mt-10 max-w-xl rounded-lg border border-stone-200 bg-white p-8">
-              <p className="text-xs font-medium text-stone-500">Reproductor de audio del archivo</p>
-              <h3 className="mt-1 text-lg font-semibold text-stone-900">{item.cleanTitle}</h3>
+            <div className="mx-auto mt-10 max-w-xl rounded-lg border border-[#E4DAC8] bg-[#FFFDF8] p-8 shadow-xs">
+              <p className="text-xs font-medium text-[#6B5D50]">Reproductor de audio del archivo</p>
+              <h3 className="mt-1 font-serif text-xl font-semibold text-[#1C1612]">{item.cleanTitle}</h3>
               {loading ? (
-                <div className="mt-5 flex items-center gap-2 text-xs text-stone-500">
-                  <Loader2 className="h-4 w-4 animate-spin text-[#1E3A8A]" />
+                <div className="mt-5 flex items-center gap-2 text-xs text-[#6B5D50]">
+                  <Loader2 className="h-4 w-4 animate-spin text-[#7C2D12]" />
                   Descargando audio desde Mega.nz...
                 </div>
               ) : error ? (
@@ -420,8 +460,8 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
           ) : isImage ? (
             <div className="flex justify-center">
               {loading ? (
-                <div className="flex items-center gap-2 py-12 text-xs text-stone-500">
-                  <Loader2 className="h-4 w-4 animate-spin text-[#1E3A8A]" />
+                <div className="flex items-center gap-2 py-12 text-xs text-[#6B5D50]">
+                  <Loader2 className="h-4 w-4 animate-spin text-[#7C2D12]" />
                   Cargando imagen desde Mega.nz...
                 </div>
               ) : error ? (
@@ -431,41 +471,41 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
                   src={mediaObjectUrl}
                   alt={item.cleanTitle}
                   referrerPolicy="no-referrer"
-                  className="max-h-[75vh] rounded border border-stone-200 bg-white object-contain shadow-sm"
+                  className="max-h-[75vh] rounded border border-[#D8CBB4] bg-white object-contain shadow-md"
                 />
               )}
             </div>
           ) : (
-            <div className="mx-auto mt-8 max-w-xl rounded-lg border border-stone-200 bg-white p-8">
-              <div className="flex items-center gap-3 text-stone-700">
-                <FileText className="h-6 w-6 text-[#1E3A8A]" />
+            <div className="mx-auto mt-8 max-w-xl rounded-lg border border-[#E4DAC8] bg-[#FFFDF8] p-8 shadow-xs">
+              <div className="flex items-center gap-3 text-[#3D3127]">
+                <FileText className="h-6 w-6 text-[#7C2D12]" />
                 <div>
-                  <h3 className="text-base font-semibold text-stone-900">
+                  <h3 className="font-serif text-lg font-semibold text-[#1C1612]">
                     Ficha del archivo ({item.extension.toUpperCase()})
                   </h3>
-                  <p className="text-xs text-stone-500">
-                    La vista de páginas interactiva está optimizada para PDF, audio e imágenes.
+                  <p className="text-xs text-[#6B5D50]">
+                    La vista interactiva está optimizada para PDF, audio e imágenes.
                   </p>
                 </div>
               </div>
 
-              <dl className="mt-6 divide-y divide-stone-100 border-t border-stone-100 text-sm">
+              <dl className="mt-6 divide-y divide-[#EFE7D7] border-t border-[#EFE7D7] text-sm">
                 <div className="flex justify-between gap-4 py-3">
-                  <dt className="text-stone-500">Nombre original</dt>
-                  <dd className="text-right font-mono text-xs text-stone-800">{item.name}</dd>
+                  <dt className="text-[#6B5D50]">Nombre original</dt>
+                  <dd className="text-right font-mono text-xs text-[#1C1612]">{item.name}</dd>
                 </div>
                 <div className="flex justify-between gap-4 py-3">
-                  <dt className="text-stone-500">Ubicación</dt>
-                  <dd className="text-right text-stone-800">{item.folderPath.join(' / ') || item.faculty}</dd>
+                  <dt className="text-[#6B5D50]">Ubicación</dt>
+                  <dd className="text-right text-[#1C1612]">{item.folderPath.join(' / ') || item.faculty}</dd>
                 </div>
                 <div className="flex justify-between gap-4 py-3">
-                  <dt className="text-stone-500">Tamaño</dt>
-                  <dd className="font-mono tabular-nums text-stone-800">{formatBytes(item.size)}</dd>
+                  <dt className="text-[#6B5D50]">Tamaño</dt>
+                  <dd className="font-mono tabular-nums text-[#1C1612]">{formatBytes(item.size)}</dd>
                 </div>
                 {item.publisher && (
                   <div className="flex justify-between gap-4 py-3">
-                    <dt className="text-stone-500">Editorial</dt>
-                    <dd className="text-stone-800">{item.publisher}</dd>
+                    <dt className="text-[#6B5D50]">Editorial</dt>
+                    <dd className="text-[#1C1612]">{item.publisher}</dd>
                   </div>
                 )}
               </dl>
@@ -475,7 +515,7 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
                   type="button"
                   disabled={downloading}
                   onClick={handleDirectDownload}
-                  className="inline-flex items-center gap-2 rounded-md bg-[#1E3A8A] px-4 py-2 text-xs font-medium text-white hover:bg-[#172D6B] disabled:opacity-60"
+                  className="inline-flex items-center gap-2 rounded-md bg-[#7C2D12] px-4 py-2 text-xs font-medium text-[#FFFDF8] hover:bg-[#5F210C] disabled:opacity-60"
                 >
                   {downloading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
                   {downloading ? 'Descargando...' : `Descargar ${item.extension.toUpperCase()}`}
@@ -483,9 +523,9 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
                 <button
                   type="button"
                   onClick={() => onOpenCite(item)}
-                  className="inline-flex items-center gap-2 rounded-md border border-stone-200 px-4 py-2 text-xs font-medium text-stone-700 hover:bg-stone-50"
+                  className="inline-flex items-center gap-2 rounded-md border border-[#D8CBB4] bg-[#FFFDF8] px-4 py-2 text-xs font-medium text-[#3D3127] hover:bg-[#F3EBDC]"
                 >
-                  <Quote className="h-4 w-4 text-[#1E3A8A]" />
+                  <Quote className="h-4 w-4 text-[#7C2D12]" />
                   Citar documento
                 </button>
               </div>
@@ -494,7 +534,7 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
         </div>
 
         {/* Footer path bar */}
-        <div className="flex items-center justify-between gap-4 border-t border-stone-200 bg-white px-6 py-2.5 text-xs text-stone-500">
+        <div className="flex items-center justify-between gap-4 border-t border-[#E4DAC8] bg-[#FFFDF8] px-6 py-2.5 text-xs text-[#6B5D50]">
           <div className="flex min-w-0 items-center gap-2">
             <FolderOpen className="h-3.5 w-3.5 shrink-0" />
             <span className="truncate">{item.folderPath.join(' / ') || item.faculty}</span>
@@ -503,7 +543,7 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
             href={item.driveUrl || item.megaUrl}
             target="_blank"
             rel="noreferrer"
-            className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 text-[#1E3A8A] hover:underline"
+            className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 font-medium text-[#7C2D12] hover:underline"
           >
             {isDrive ? 'Abrir en Drive' : 'Carpeta Mega'}
             <ExternalLink className="h-3 w-3" />

@@ -1,6 +1,11 @@
+import { isSafeDriveUrl } from './catalogClassifier.ts';
+
 export const DEFAULT_DRIVE_URL =
   'https://drive.google.com/drive/folders/1UOebmXCpCdayOq8pn8jT4vn16F7RZmX1';
 const CACHE_TTL_MS = 1000 * 60 * 30; // 30 minutes
+const REQUEST_TIMEOUT_MS = 10000;
+const FILE_TIMEOUT_MS = 25000;
+const USER_AGENT = 'Mozilla/5.0 (compatible; BibliotecaSanJose/2.0)';
 
 export interface DriveCatalogItem {
   id: string;
@@ -43,6 +48,12 @@ export interface DriveCatalogPayload {
   items: DriveCatalogItem[];
 }
 
+export interface DriveCacheStats {
+  cachedFolders: number;
+  inFlight: number;
+  totalIndexedFiles: number;
+}
+
 const driveCache = new Map<string, DriveCatalogPayload>();
 const inFlightDriveLoads = new Map<string, Promise<DriveCatalogPayload>>();
 
@@ -73,14 +84,68 @@ const KNOWN_CHOIR_AUTHORS: Array<{ match: RegExp; label: string }> = [
   { match: /\bperosi\b/i, label: 'Lorenzo Perosi' },
 ];
 
+export function getDriveCacheStats(): DriveCacheStats {
+  let totalIndexedFiles = 0;
+  for (const payload of driveCache.values()) {
+    totalIndexedFiles += payload.totalFiles;
+  }
+  return {
+    cachedFolders: driveCache.size,
+    inFlight: inFlightDriveLoads.size,
+    totalIndexedFiles,
+  };
+}
+
 export function extractDriveFolderId(input: string): string {
   const trimmed = input.trim();
   if (/^[a-zA-Z0-9_-]{20,}$/.test(trimmed)) return trimmed;
+  if (!isSafeDriveUrl(trimmed)) return '';
   const folderMatch = trimmed.match(/\/folders\/([a-zA-Z0-9_-]+)/);
   if (folderMatch) return folderMatch[1];
   const idMatch = trimmed.match(/[?&]id=([a-zA-Z0-9_-]+)/);
   if (idMatch) return idMatch[1];
   return '';
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function fetchWithRetry(
+  url: string,
+  timeoutMs = REQUEST_TIMEOUT_MS,
+  retries = 2
+): Promise<Response> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, {
+        redirect: 'follow',
+        signal: controller.signal,
+        headers: {
+          'User-Agent': USER_AGENT,
+        },
+      });
+      if (res.status === 429 || (res.status >= 500 && res.status <= 599)) {
+        if (attempt < retries) {
+          await sleep(250 * Math.pow(2, attempt));
+          continue;
+        }
+      }
+      return res;
+    } catch (err) {
+      lastErr = err;
+      if (attempt < retries) {
+        await sleep(250 * Math.pow(2, attempt));
+        continue;
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('Error de red al conectar con Google Drive.');
 }
 
 function decodeHtmlEntities(str: string): string {
@@ -242,11 +307,11 @@ export async function loadDriveCatalog(
           const task = queue.shift()!;
           active++;
 
-          fetch(`https://drive.google.com/embeddedfolderview?id=${encodeURIComponent(task.id)}`, {
-            headers: {
-              'User-Agent': 'Mozilla/5.0 (compatible; BibliotecaSanJose/1.0)',
-            },
-          })
+          fetchWithRetry(
+            `https://drive.google.com/embeddedfolderview?id=${encodeURIComponent(task.id)}`,
+            REQUEST_TIMEOUT_MS,
+            task.isRoot ? 2 : 1
+          )
             .then(async (res) => {
               if (!res.ok) {
                 throw new Error(`Google Drive devolvió estado ${res.status}`);
@@ -366,4 +431,47 @@ export async function loadDriveCatalog(
   } finally {
     inFlightDriveLoads.delete(folderId);
   }
+}
+
+export async function fetchDriveFileResponse(id: string): Promise<Response> {
+  if (!id || !/^[a-zA-Z0-9_-]{10,}$/.test(id)) {
+    throw new Error('ID de archivo de Google Drive inválido.');
+  }
+
+  const initialUrl = `https://drive.google.com/uc?export=download&id=${encodeURIComponent(id)}`;
+  const upstream = await fetchWithRetry(initialUrl, FILE_TIMEOUT_MS, 2);
+
+  if (!upstream.ok) {
+    throw new Error(`Google Drive respondió con estado ${upstream.status}.`);
+  }
+
+  const contentType = (upstream.headers.get('content-type') || '').toLowerCase();
+  // Google Drive returns an HTML confirmation interstitial for larger files
+  if (contentType.includes('text/html')) {
+    const html = await upstream.text();
+    const uuidMatch = html.match(/name="uuid"\s+value="([^"]+)"/);
+    const confirmMatch = html.match(/name="confirm"\s+value="([^"]+)"/) || html.match(/confirm=([0-9A-Za-z_-]+)/);
+    if (uuidMatch || confirmMatch) {
+      const params = new URLSearchParams({
+        id,
+        export: 'download',
+        confirm: confirmMatch ? confirmMatch[1] : 't',
+      });
+      if (uuidMatch) {
+        params.set('uuid', uuidMatch[1]);
+      }
+      const confirmedRes = await fetchWithRetry(
+        `https://drive.usercontent.google.com/download?${params.toString()}`,
+        FILE_TIMEOUT_MS,
+        1
+      );
+      if (!confirmedRes.ok) {
+        throw new Error(`No se pudo confirmar la descarga en Google Drive (${confirmedRes.status}).`);
+      }
+      return confirmedRes;
+    }
+    throw new Error('El archivo en Google Drive requiere acceso público o excede la descarga directa.');
+  }
+
+  return upstream;
 }

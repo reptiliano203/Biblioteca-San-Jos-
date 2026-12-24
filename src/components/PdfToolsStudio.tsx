@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Combine,
   Scissors,
@@ -15,11 +15,13 @@ import {
   Loader2,
   Image as ImageIcon,
   Search,
+  X,
 } from 'lucide-react';
 import { PDFDocument } from 'pdf-lib';
 import type { CatalogItem } from '../types';
 import { formatBytes, normalizeText, triggerBytesDownload, triggerTextDownload } from '../utils/citationUtils';
 import {
+  destroyPdfProxy,
   extractPagesFromPdf,
   extractPdfTextFromBytes,
   fetchCatalogItemPdfBytes,
@@ -61,6 +63,7 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
   incomingItem,
   incomingBytes,
 }) => {
+  const thumbJobRef = useRef(0);
   const [activeTool, setActiveTool] = useState<ToolTab>('split');
   const [mergeQueue, setMergeQueue] = useState<LoadedPdf[]>([]);
   const [activePdf, setActivePdf] = useState<LoadedPdf | null>(null);
@@ -93,6 +96,16 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
   const [pickerSource, setPickerSource] = useState<'mega' | 'drive'>('mega');
   const [megaSearch, setMegaSearch] = useState('');
   const [loadingMegaId, setLoadingMegaId] = useState('');
+  const [loadingSourceLabel, setLoadingSourceLabel] = useState('');
+
+  useEffect(() => {
+    if (!showMegaPicker) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowMegaPicker(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showMegaPicker]);
 
   const activeSourceList = pickerSource === 'drive' ? choirItems : catalogItems;
   const pdfCatalogItems = activeSourceList.filter((i) => i.extension.toLowerCase() === 'pdf');
@@ -100,14 +113,13 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
     ? pdfCatalogItems
         .filter((i) => {
           const q = normalizeText(megaSearch);
-          return (
-            normalizeText(i.cleanTitle).includes(q) ||
-            normalizeText(i.name).includes(q) ||
-            normalizeText(i.topic).includes(q)
-          );
+          const hay =
+            i.searchIndex ||
+            normalizeText(`${i.cleanTitle} ${i.name} ${i.topic} ${i.author}`);
+          return hay.includes(q);
         })
-        .slice(0, 30)
-    : pdfCatalogItems.slice(0, 30);
+        .slice(0, 36)
+    : pdfCatalogItems.slice(0, 36);
 
   const loadPdfObject = async (name: string, bytes: Uint8Array, sourceLabel: string): Promise<LoadedPdf> => {
     const copy = new Uint8Array(bytes.byteLength);
@@ -123,6 +135,7 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
   };
 
   const activateSinglePdf = async (loaded: LoadedPdf) => {
+    const jobId = ++thumbJobRef.current;
     setActivePdf(loaded);
     setError('');
     setStatusMessage('');
@@ -131,28 +144,37 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
     setRangeInput(loaded.pageCount >= 3 ? '1-3' : `1-${loaded.pageCount}`);
     setExportPngPage(1);
 
-    // Inspect metadata via pdf-lib
     try {
       const doc = await PDFDocument.load(loaded.bytes, { ignoreEncryption: true });
+      if (thumbJobRef.current !== jobId) return;
       setPdfMeta({
         title: doc.getTitle() || '',
         author: doc.getAuthor() || '',
         creator: doc.getCreator() || '',
       });
     } catch {
-      setPdfMeta({ title: '', author: '', creator: '' });
+      if (thumbJobRef.current === jobId) {
+        setPdfMeta({ title: '', author: '', creator: '' });
+      }
     }
 
-    // Render thumbnails (up to first 36 pages to keep UI snappy)
     setLoadingThumbs(true);
     setThumbs([]);
+    let pdf: pdfjsLib.PDFDocumentProxy | null = null;
+    let loadingTask: pdfjsLib.PDFDocumentLoadingTask | null = null;
     try {
       const copy = new Uint8Array(loaded.bytes.byteLength);
       copy.set(loaded.bytes);
-      const pdf = await pdfjsLib.getDocument({ data: copy }).promise;
+      loadingTask = pdfjsLib.getDocument({ data: copy });
+      pdf = await loadingTask.promise;
+      if (thumbJobRef.current !== jobId) {
+        await destroyPdfProxy(pdf, loadingTask);
+        return;
+      }
       const limit = Math.min(pdf.numPages, 36);
       const list: PageThumb[] = [];
       for (let p = 1; p <= limit; p++) {
+        if (thumbJobRef.current !== jobId) break;
         const thumbUrl = await renderPdfPageToDataUrl(pdf, p, 0.3);
         list.push({
           originalIndex: p - 1,
@@ -161,11 +183,20 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
           thumbUrl,
         });
       }
-      setThumbs(list);
+      if (thumbJobRef.current === jobId) {
+        setThumbs(list);
+      }
     } catch (err: any) {
-      setError(err?.message || 'No se pudieron generar las miniaturas de las páginas.');
+      if (thumbJobRef.current === jobId) {
+        setError(err?.message || 'No se pudieron generar las miniaturas de las páginas.');
+      }
     } finally {
-      setLoadingThumbs(false);
+      if (pdf || loadingTask) {
+        void destroyPdfProxy(pdf, loadingTask);
+      }
+      if (thumbJobRef.current === jobId) {
+        setLoadingThumbs(false);
+      }
     }
   };
 
@@ -174,15 +205,15 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
     let cancelled = false;
     (async () => {
       setLoadingMegaId(incomingItem.id);
+      setLoadingSourceLabel(incomingItem.source === 'drive' ? 'Google Drive' : 'Mega.nz');
       setError('');
       try {
-        const bytes =
-          incomingBytes || (await fetchCatalogItemPdfBytes(incomingItem));
+        const bytes = incomingBytes || (await fetchCatalogItemPdfBytes(incomingItem));
         if (cancelled) return;
         const loaded = await loadPdfObject(
           incomingItem.name,
           bytes,
-          incomingItem.source === 'drive' ? 'Coro (Google Drive)' : 'Biblioteca Mega.nz'
+          incomingItem.source === 'drive' ? 'Coro (Google Drive)' : 'Librería (Mega.nz)'
         );
         if (cancelled) return;
         await activateSinglePdf(loaded);
@@ -194,7 +225,10 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
           setError(err?.message || 'No se pudo abrir el PDF en las herramientas.');
         }
       } finally {
-        if (!cancelled) setLoadingMegaId('');
+        if (!cancelled) {
+          setLoadingMegaId('');
+          setLoadingSourceLabel('');
+        }
       }
     })();
     return () => {
@@ -229,6 +263,7 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
 
   const handlePickMegaPdf = async (item: CatalogItem) => {
     setLoadingMegaId(item.id);
+    setLoadingSourceLabel(item.source === 'drive' ? 'Google Drive' : 'Mega.nz');
     setError('');
     try {
       const bytes = await fetchCatalogItemPdfBytes(item);
@@ -245,9 +280,10 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
       }
       setShowMegaPicker(false);
     } catch (err: any) {
-      setError(err?.message || 'No se pudo descargar el PDF de Mega.nz.');
+      setError(err?.message || 'No se pudo descargar el PDF seleccionado.');
     } finally {
       setLoadingMegaId('');
+      setLoadingSourceLabel('');
     }
   };
 
@@ -335,7 +371,6 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
         originalIndex: t.originalIndex,
         rotationDelta: t.rotationDelta,
       }));
-      // Include remaining pages beyond thumbnail limit if PDF had > 36 pages
       if (activePdf.pageCount > 36) {
         for (let i = 36; i < activePdf.pageCount; i++) {
           specs.push({ originalIndex: i, rotationDelta: 0 });
@@ -391,10 +426,13 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
     if (!activePdf) return;
     setBusy(true);
     setError('');
+    let doc: pdfjsLib.PDFDocumentProxy | null = null;
+    let loadingTask: pdfjsLib.PDFDocumentLoadingTask | null = null;
     try {
       const copy = new Uint8Array(activePdf.bytes.byteLength);
       copy.set(activePdf.bytes);
-      const doc = await pdfjsLib.getDocument({ data: copy }).promise;
+      loadingTask = pdfjsLib.getDocument({ data: copy });
+      doc = await loadingTask.promise;
       const safePage = Math.max(1, Math.min(doc.numPages, exportPngPage));
       const dataUrl = await renderPdfPageToDataUrl(doc, safePage, 2.0);
       const a = document.createElement('a');
@@ -407,6 +445,9 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
     } catch (err: any) {
       setError(err?.message || 'Error al exportar página como imagen.');
     } finally {
+      if (doc || loadingTask) {
+        void destroyPdfProxy(doc, loadingTask);
+      }
       setBusy(false);
     }
   };
@@ -421,25 +462,26 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
 
   return (
     <div className="mx-auto max-w-[1360px] px-4 py-8 sm:px-6">
-      <div className="mb-6 flex flex-wrap items-end justify-between gap-4 border-b border-stone-200 pb-5">
+      <div className="mb-6 flex flex-wrap items-end justify-between gap-4 rounded-xl border border-[#D8CBB4] bg-[#FFFDF8]/95 px-6 py-5 shadow-xs">
         <div>
-          <h1 className="text-3xl font-semibold tracking-tight text-stone-900">
+          <p className="text-xs font-medium text-[#7C2D12]">Taller documental en el navegador</p>
+          <h1 className="mt-1 text-3xl font-semibold tracking-tight text-[#1C1612]">
             Herramientas PDF
           </h1>
-          <p className="mt-1 text-sm text-stone-600">
-            Procesamiento local directo en tu navegador sobre archivos de Mega.nz o documentos propios: unir, dividir, rotar, numerar y extraer texto.
+          <p className="mt-1 text-sm text-[#6B5D50]">
+            Edita libros de la librería, partituras del coro o documentos propios sin subirlos a terceros.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={() => setShowMegaPicker(true)}
-            className="inline-flex items-center gap-2 whitespace-nowrap shrink-0 rounded-md border border-stone-300 bg-white px-3.5 py-2 text-xs font-medium text-stone-700 hover:bg-stone-50"
+            className="inline-flex items-center gap-2 whitespace-nowrap shrink-0 rounded-md border border-[#D8CBB4] bg-[#FAF5EA] px-3.5 py-2 text-xs font-medium text-[#3D3127] hover:bg-[#EFE7D7]"
           >
             <Search className="h-3.5 w-3.5" />
             Elegir PDF del archivo
           </button>
-          <label className="inline-flex cursor-pointer items-center gap-2 whitespace-nowrap shrink-0 rounded-md bg-[#1E3A8A] px-4 py-2 text-xs font-medium text-white hover:bg-[#172D6B]">
+          <label className="inline-flex cursor-pointer items-center gap-2 whitespace-nowrap shrink-0 rounded-md bg-[#7C2D12] px-4 py-2 text-xs font-medium text-[#FFFDF8] hover:bg-[#5F210C]">
             <Upload className="h-3.5 w-3.5" />
             Subir PDF local
             <input
@@ -454,7 +496,7 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
       </div>
 
       {/* Tool Tabs */}
-      <div className="mb-6 flex flex-wrap items-center gap-1 rounded-md bg-stone-100 p-1">
+      <div className="mb-6 flex flex-wrap items-center gap-1 rounded-lg border border-[#D8CBB4] bg-[#EFE7D7]/90 p-1">
         {tools.map((t) => {
           const Icon = t.icon;
           return (
@@ -466,10 +508,10 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
                 setError('');
                 setStatusMessage('');
               }}
-              className={`inline-flex items-center gap-2 whitespace-nowrap shrink-0 rounded px-3.5 py-2 text-xs font-medium transition-colors ${
+              className={`inline-flex items-center gap-2 whitespace-nowrap shrink-0 rounded-md px-3.5 py-2 text-xs font-medium transition-colors ${
                 activeTool === t.id
-                  ? 'bg-white text-[#1E3A8A] shadow-xs'
-                  : 'text-stone-600 hover:text-stone-900'
+                  ? 'bg-[#FFFDF8] text-[#7C2D12] shadow-xs'
+                  : 'text-[#5A4C40] hover:text-[#1C1612]'
               }`}
             >
               <Icon className="h-3.5 w-3.5" />
@@ -480,9 +522,9 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
       </div>
 
       {loadingMegaId && (
-        <div className="mb-4 flex items-center gap-2 rounded-md border border-[#1E3A8A]/20 bg-[#1E3A8A]/5 px-4 py-3 text-xs text-[#1E3A8A]">
+        <div className="mb-4 flex items-center gap-2 rounded-md border border-[#B48A3E]/40 bg-[#FBF4E4] px-4 py-3 text-xs text-[#5C3F0E]">
           <Loader2 className="h-4 w-4 animate-spin" />
-          Descargando y preparando el documento PDF desde Mega.nz...
+          Descargando y preparando el documento PDF desde {loadingSourceLabel || 'el archivo'}...
         </div>
       )}
 
@@ -493,20 +535,20 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
       )}
 
       {statusMessage && (
-        <div className="mb-4 rounded-md border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs text-emerald-800">
+        <div className="mb-4 rounded-md border border-emerald-300 bg-emerald-50 px-4 py-3 text-xs text-emerald-900">
           {statusMessage}
         </div>
       )}
 
       {/* MERGE WORKSPACE */}
       {activeTool === 'merge' ? (
-        <div className="rounded-lg border border-stone-200 bg-white p-6">
-          <div className="flex flex-wrap items-center justify-between gap-4 border-b border-stone-100 pb-4">
+        <div className="rounded-xl border border-[#D8CBB4] bg-[#FFFDF8] p-6 shadow-xs">
+          <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#EFE7D7] pb-4">
             <div>
-              <h2 className="text-lg font-semibold text-stone-900">
+              <h2 className="text-lg font-semibold text-[#1C1612]">
                 Cola de unión ({mergeQueue.length} archivos)
               </h2>
-              <p className="text-xs text-stone-500">
+              <p className="text-xs text-[#6B5D50]">
                 Ordena los documentos y pulsa «Unir y descargar PDF».
               </p>
             </div>
@@ -514,7 +556,7 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
               type="button"
               disabled={busy || mergeQueue.length < 2}
               onClick={handleMergeDownload}
-              className="inline-flex items-center gap-2 whitespace-nowrap shrink-0 rounded-md bg-[#1E3A8A] px-4 py-2 text-xs font-medium text-white hover:bg-[#172D6B] disabled:opacity-50"
+              className="inline-flex items-center gap-2 whitespace-nowrap shrink-0 rounded-md bg-[#7C2D12] px-4 py-2 text-xs font-medium text-[#FFFDF8] hover:bg-[#5F210C] disabled:opacity-50"
             >
               {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
               Unir y descargar PDF
@@ -522,21 +564,21 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
           </div>
 
           {mergeQueue.length === 0 ? (
-            <div className="py-12 text-center text-sm text-stone-500">
-              Añade al menos dos archivos PDF desde tu equipo o desde el catálogo de Mega.nz.
+            <div className="py-12 text-center text-sm text-[#6B5D50]">
+              Añade al menos dos archivos PDF desde tu equipo, la librería o el coro.
             </div>
           ) : (
-            <ul className="mt-4 divide-y divide-stone-100">
+            <ul className="mt-4 divide-y divide-[#EFE7D7]">
               {mergeQueue.map((item, idx) => (
                 <li key={item.id} className="flex items-center justify-between gap-4 py-3">
                   <div className="min-w-0">
-                    <p className="truncate text-sm font-medium text-stone-900">
-                      <span className="mr-2 font-mono text-xs tabular-nums text-stone-400">
+                    <p className="truncate text-sm font-medium text-[#1C1612]">
+                      <span className="mr-2 font-mono text-xs tabular-nums text-[#8C7B6B]">
                         {String(idx + 1).padStart(2, '0')}
                       </span>
                       {item.name}
                     </p>
-                    <p className="mt-0.5 font-mono text-xs tabular-nums text-stone-500">
+                    <p className="mt-0.5 font-mono text-xs tabular-nums text-[#6B5D50]">
                       {item.pageCount} páginas · {formatBytes(item.bytes.byteLength)} · {item.sourceLabel}
                     </p>
                   </div>
@@ -551,7 +593,7 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
                           return c;
                         })
                       }
-                      className="rounded p-1.5 text-stone-500 hover:bg-stone-100 disabled:opacity-30"
+                      className="rounded p-1.5 text-[#6B5D50] hover:bg-[#EFE7D7] disabled:opacity-30"
                       aria-label="Subir"
                     >
                       <ArrowUp className="h-4 w-4" />
@@ -566,7 +608,7 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
                           return c;
                         })
                       }
-                      className="rounded p-1.5 text-stone-500 hover:bg-stone-100 disabled:opacity-30"
+                      className="rounded p-1.5 text-[#6B5D50] hover:bg-[#EFE7D7] disabled:opacity-30"
                       aria-label="Bajar"
                     >
                       <ArrowDown className="h-4 w-4" />
@@ -574,7 +616,7 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
                     <button
                       type="button"
                       onClick={() => setMergeQueue((prev) => prev.filter((_, i) => i !== idx))}
-                      className="rounded p-1.5 text-stone-400 hover:bg-stone-100 hover:text-red-600"
+                      className="rounded p-1.5 text-[#8C7B6B] hover:bg-[#EFE7D7] hover:text-red-700"
                       aria-label="Quitar"
                     >
                       <Trash2 className="h-4 w-4" />
@@ -586,23 +628,23 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
           )}
         </div>
       ) : !activePdf ? (
-        <div className="flex min-h-[360px] flex-col items-center justify-center rounded-lg border border-dashed border-stone-300 bg-white/70 p-10 text-center">
-          <FileText className="h-9 w-9 text-stone-400" />
-          <h2 className="mt-4 text-xl font-semibold text-stone-900">
+        <div className="flex min-h-[340px] flex-col items-center justify-center rounded-xl border border-dashed border-[#CBB99B] bg-[#FFFDF8]/95 p-10 text-center shadow-xs">
+          <FileText className="h-9 w-9 text-[#8C7B6B]" />
+          <h2 className="mt-4 text-xl font-semibold text-[#1C1612]">
             Carga un PDF para empezar
           </h2>
-          <p className="mt-2 max-w-md text-sm text-stone-600">
-            Selecciona cualquier libro PDF desde el catálogo de Mega.nz o sube un archivo PDF desde tu ordenador.
+          <p className="mt-2 max-w-md text-sm text-[#6B5D50]">
+            Selecciona cualquier libro PDF de la librería, una partitura del coro o sube un archivo desde tu equipo.
           </p>
           <div className="mt-5 flex flex-wrap justify-center gap-3">
             <button
               type="button"
               onClick={() => setShowMegaPicker(true)}
-              className="rounded-md border border-stone-300 bg-white px-4 py-2 text-xs font-medium text-stone-700 hover:bg-stone-50"
+              className="rounded-md border border-[#D8CBB4] bg-[#FAF5EA] px-4 py-2 text-xs font-medium text-[#3D3127] hover:bg-[#EFE7D7]"
             >
-              Buscar PDF en Mega.nz
+              Buscar en Librería o Coro
             </button>
-            <label className="cursor-pointer rounded-md bg-[#1E3A8A] px-4 py-2 text-xs font-medium text-white hover:bg-[#172D6B]">
+            <label className="cursor-pointer rounded-md bg-[#7C2D12] px-4 py-2 text-xs font-medium text-[#FFFDF8] hover:bg-[#5F210C]">
               Seleccionar archivo local
               <input type="file" accept="application/pdf" onChange={handleLocalFiles} className="hidden" />
             </label>
@@ -611,15 +653,15 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
       ) : (
         <div className="space-y-6">
           {/* Active PDF Summary Strip */}
-          <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-stone-200 bg-white px-5 py-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-[#D8CBB4] bg-[#FFFDF8] px-5 py-3.5 shadow-xs">
             <div className="min-w-0">
-              <p className="truncate text-sm font-semibold text-stone-900">{activePdf.name}</p>
-              <p className="font-mono text-xs tabular-nums text-stone-500">
+              <p className="truncate text-sm font-semibold text-[#1C1612]">{activePdf.name}</p>
+              <p className="font-mono text-xs tabular-nums text-[#6B5D50]">
                 {activePdf.pageCount} páginas · {formatBytes(activePdf.bytes.byteLength)} · {activePdf.sourceLabel}
               </p>
             </div>
             {activePdf.pageCount > 36 && (
-              <p className="text-xs text-stone-500">
+              <p className="text-xs text-[#6B5D50]">
                 Se muestran miniaturas de las primeras 36 páginas para mantener la fluidez.
               </p>
             )}
@@ -627,10 +669,10 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
 
           {/* SPLIT / EXTRACT */}
           {activeTool === 'split' && (
-            <div className="rounded-lg border border-stone-200 bg-white p-6">
-              <div className="flex flex-wrap items-end justify-between gap-4 border-b border-stone-100 pb-5">
+            <div className="rounded-xl border border-[#D8CBB4] bg-[#FFFDF8] p-6 shadow-xs">
+              <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[#EFE7D7] pb-5">
                 <div className="max-w-md flex-1">
-                  <label className="block text-xs font-medium text-stone-700">
+                  <label className="block text-xs font-medium text-[#4A3D32]">
                     Páginas o rangos a extraer (ej. 1-5, 8, 12-15)
                   </label>
                   <input
@@ -640,14 +682,14 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
                       setRangeInput(e.target.value);
                       setSelectedPages(new Set(parsePageRange(e.target.value, activePdf.pageCount)));
                     }}
-                    className="mt-1.5 w-full rounded-md border border-stone-300 px-3 py-2 font-mono text-sm tabular-nums focus:border-[#1E3A8A] focus:outline-none"
+                    className="mt-1.5 w-full rounded-md border border-[#D8CBB4] bg-[#FAF5EA]/50 px-3 py-2 font-mono text-sm tabular-nums text-[#1C1612] focus:border-[#7C2D12] focus:outline-none"
                   />
                 </div>
                 <button
                   type="button"
                   disabled={busy}
                   onClick={handleSplitDownload}
-                  className="inline-flex items-center gap-2 whitespace-nowrap shrink-0 rounded-md bg-[#1E3A8A] px-4 py-2.5 text-xs font-medium text-white hover:bg-[#172D6B] disabled:opacity-50"
+                  className="inline-flex items-center gap-2 whitespace-nowrap shrink-0 rounded-md bg-[#7C2D12] px-4 py-2.5 text-xs font-medium text-[#FFFDF8] hover:bg-[#5F210C] disabled:opacity-50"
                 >
                   {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Scissors className="h-4 w-4" />}
                   Extraer y descargar PDF
@@ -655,8 +697,8 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
               </div>
 
               {loadingThumbs ? (
-                <div className="flex items-center justify-center py-12 text-xs text-stone-500">
-                  <Loader2 className="mr-2 h-4 w-4 animate-spin text-[#1E3A8A]" />
+                <div className="flex items-center justify-center py-12 text-xs text-[#6B5D50]">
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin text-[#7C2D12]" />
                   Renderizando miniaturas...
                 </div>
               ) : (
@@ -670,18 +712,18 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
                         onClick={() => toggleSelectedPage(t.pageNumber)}
                         className={`group flex flex-col items-center rounded-md border p-2 transition-colors ${
                           selected
-                            ? 'border-[#1E3A8A] bg-[#1E3A8A]/5'
-                            : 'border-stone-200 bg-stone-50/50 hover:border-stone-300'
+                            ? 'border-[#7C2D12] bg-[#FBF1EA]'
+                            : 'border-[#E4DAC8] bg-[#FAF5EA]/60 hover:border-[#CBB99B]'
                         }`}
                       >
                         <img
                           src={t.thumbUrl}
                           alt={`Página ${t.pageNumber}`}
-                          className="h-36 w-full rounded border border-stone-200 bg-white object-contain"
+                          className="h-36 w-full rounded border border-[#E4DAC8] bg-white object-contain"
                         />
                         <span
                           className={`mt-2 font-mono text-xs tabular-nums ${
-                            selected ? 'font-semibold text-[#1E3A8A]' : 'text-stone-600'
+                            selected ? 'font-semibold text-[#7C2D12]' : 'text-[#6B5D50]'
                           }`}
                         >
                           Pág. {t.pageNumber}
@@ -696,16 +738,16 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
 
           {/* ROTATE & ORGANIZE */}
           {activeTool === 'organize' && (
-            <div className="rounded-lg border border-stone-200 bg-white p-6">
-              <div className="flex flex-wrap items-center justify-between gap-4 border-b border-stone-100 pb-4">
-                <p className="text-xs text-stone-600">
+            <div className="rounded-xl border border-[#D8CBB4] bg-[#FFFDF8] p-6 shadow-xs">
+              <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#EFE7D7] pb-4">
+                <p className="text-xs text-[#6B5D50]">
                   Rota páginas 90°, reordénalas o elimina hojas antes de guardar el nuevo PDF.
                 </p>
                 <button
                   type="button"
                   disabled={busy}
                   onClick={handleSaveOrganized}
-                  className="inline-flex items-center gap-2 whitespace-nowrap shrink-0 rounded-md bg-[#1E3A8A] px-4 py-2 text-xs font-medium text-white hover:bg-[#172D6B] disabled:opacity-50"
+                  className="inline-flex items-center gap-2 whitespace-nowrap shrink-0 rounded-md bg-[#7C2D12] px-4 py-2 text-xs font-medium text-[#FFFDF8] hover:bg-[#5F210C] disabled:opacity-50"
                 >
                   {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
                   Guardar PDF organizado
@@ -713,8 +755,8 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
               </div>
 
               {loadingThumbs ? (
-                <div className="flex items-center justify-center py-12 text-xs text-stone-500">
-                  <Loader2 className="mr-2 h-4 w-4 animate-spin text-[#1E3A8A]" />
+                <div className="flex items-center justify-center py-12 text-xs text-[#6B5D50]">
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin text-[#7C2D12]" />
                   Renderizando miniaturas...
                 </div>
               ) : (
@@ -722,9 +764,9 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
                   {thumbs.map((t, idx) => (
                     <div
                       key={`${t.originalIndex}-${idx}`}
-                      className="flex flex-col rounded-md border border-stone-200 bg-stone-50/40 p-2.5"
+                      className="flex flex-col rounded-md border border-[#E4DAC8] bg-[#FAF5EA]/60 p-2.5"
                     >
-                      <div className="flex h-40 items-center justify-center overflow-hidden rounded border border-stone-200 bg-white">
+                      <div className="flex h-40 items-center justify-center overflow-hidden rounded border border-[#E4DAC8] bg-white">
                         <img
                           src={t.thumbUrl}
                           alt={`Página ${t.pageNumber}`}
@@ -733,7 +775,7 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
                         />
                       </div>
                       <div className="mt-2 flex items-center justify-between">
-                        <span className="font-mono text-xs tabular-nums text-stone-600">
+                        <span className="font-mono text-xs tabular-nums text-[#6B5D50]">
                           #{t.pageNumber}
                         </span>
                         <div className="flex items-center gap-0.5">
@@ -741,7 +783,7 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
                             type="button"
                             disabled={idx === 0}
                             onClick={() => moveThumb(idx, -1)}
-                            className="rounded p-1 text-stone-500 hover:bg-stone-200 disabled:opacity-30"
+                            className="rounded p-1 text-[#6B5D50] hover:bg-[#EFE7D7] disabled:opacity-30"
                             aria-label="Mover a la izquierda"
                           >
                             <ArrowLeft className="h-3.5 w-3.5" />
@@ -749,7 +791,7 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
                           <button
                             type="button"
                             onClick={() => rotateThumb(idx)}
-                            className="rounded p-1 text-stone-600 hover:bg-stone-200"
+                            className="rounded p-1 text-[#3D3127] hover:bg-[#EFE7D7]"
                             aria-label="Rotar 90 grados"
                           >
                             <RotateCw className="h-3.5 w-3.5" />
@@ -758,7 +800,7 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
                             type="button"
                             disabled={idx === thumbs.length - 1}
                             onClick={() => moveThumb(idx, 1)}
-                            className="rounded p-1 text-stone-500 hover:bg-stone-200 disabled:opacity-30"
+                            className="rounded p-1 text-[#6B5D50] hover:bg-[#EFE7D7] disabled:opacity-30"
                             aria-label="Mover a la derecha"
                           >
                             <ArrowRight className="h-3.5 w-3.5" />
@@ -767,7 +809,7 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
                             type="button"
                             disabled={thumbs.length <= 1}
                             onClick={() => removeThumb(idx)}
-                            className="rounded p-1 text-stone-400 hover:bg-stone-200 hover:text-red-600 disabled:opacity-30"
+                            className="rounded p-1 text-[#8C7B6B] hover:bg-[#EFE7D7] hover:text-red-700 disabled:opacity-30"
                             aria-label="Eliminar página"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
@@ -781,35 +823,35 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
             </div>
           )}
 
-          {/* STAMP: PAGE NUMBERS & WATERMARK */}
+          {/* STAMP */}
           {activeTool === 'stamp' && (
-            <div className="rounded-lg border border-stone-200 bg-white p-6">
+            <div className="rounded-xl border border-[#D8CBB4] bg-[#FFFDF8] p-6 shadow-xs">
               <div className="max-w-lg space-y-5">
-                <label className="flex items-center gap-2.5 text-sm font-medium text-stone-800">
+                <label className="flex items-center gap-2.5 text-sm font-medium text-[#1C1612]">
                   <input
                     type="checkbox"
                     checked={addPageNumbers}
                     onChange={(e) => setAddPageNumbers(e.target.checked)}
-                    className="h-4 w-4 accent-[#1E3A8A]"
+                    className="h-4 w-4 accent-[#7C2D12]"
                   />
                   Añadir numeración académica al pie («Página X de Y»)
                 </label>
 
                 <div>
-                  <label className="block text-xs font-medium text-stone-700">
+                  <label className="block text-xs font-medium text-[#4A3D32]">
                     Texto de marca de agua diagonal (opcional)
                   </label>
                   <input
                     type="text"
                     value={watermarkText}
                     onChange={(e) => setWatermarkText(e.target.value)}
-                    placeholder="Ej. Material de estudio — Seminario"
-                    className="mt-1.5 w-full rounded-md border border-stone-300 px-3 py-2 text-sm focus:border-[#1E3A8A] focus:outline-none"
+                    placeholder="Ej. Biblioteca San José — Uso académico"
+                    className="mt-1.5 w-full rounded-md border border-[#D8CBB4] bg-[#FAF5EA]/50 px-3 py-2 text-sm text-[#1C1612] focus:border-[#7C2D12] focus:outline-none"
                   />
                 </div>
 
                 <div>
-                  <label className="block text-xs font-medium text-stone-700">
+                  <label className="block text-xs font-medium text-[#4A3D32]">
                     Opacidad de la marca de agua: {Math.round(watermarkOpacity * 100)}%
                   </label>
                   <input
@@ -819,7 +861,7 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
                     step={0.05}
                     value={watermarkOpacity}
                     onChange={(e) => setWatermarkOpacity(parseFloat(e.target.value))}
-                    className="mt-2 w-full accent-[#1E3A8A]"
+                    className="mt-2 w-full accent-[#7C2D12]"
                   />
                 </div>
 
@@ -827,7 +869,7 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
                   type="button"
                   disabled={busy}
                   onClick={handleStampDownload}
-                  className="inline-flex items-center gap-2 rounded-md bg-[#1E3A8A] px-5 py-2.5 text-xs font-medium text-white hover:bg-[#172D6B] disabled:opacity-50"
+                  className="inline-flex items-center gap-2 rounded-md bg-[#7C2D12] px-5 py-2.5 text-xs font-medium text-[#FFFDF8] hover:bg-[#5F210C] disabled:opacity-50"
                 >
                   {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Stamp className="h-4 w-4" />}
                   Aplicar y descargar PDF
@@ -836,47 +878,47 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
             </div>
           )}
 
-          {/* EXTRACT TEXT, METADATA & PNG */}
+          {/* EXTRACT */}
           {activeTool === 'extract' && (
             <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
               <div className="lg:col-span-4 space-y-5">
-                <div className="rounded-lg border border-stone-200 bg-white p-5">
-                  <h3 className="text-sm font-semibold text-stone-900">Metadatos internos</h3>
-                  <dl className="mt-3 divide-y divide-stone-100 text-xs">
+                <div className="rounded-xl border border-[#D8CBB4] bg-[#FFFDF8] p-5 shadow-xs">
+                  <h3 className="text-sm font-semibold text-[#1C1612]">Metadatos internos</h3>
+                  <dl className="mt-3 divide-y divide-[#EFE7D7] text-xs">
                     <div className="flex justify-between gap-2 py-2">
-                      <dt className="text-stone-500">Título PDF</dt>
-                      <dd className="text-right text-stone-800">{pdfMeta.title || '—'}</dd>
+                      <dt className="text-[#6B5D50]">Título PDF</dt>
+                      <dd className="text-right text-[#1C1612]">{pdfMeta.title || '—'}</dd>
                     </div>
                     <div className="flex justify-between gap-2 py-2">
-                      <dt className="text-stone-500">Autor PDF</dt>
-                      <dd className="text-right text-stone-800">{pdfMeta.author || '—'}</dd>
+                      <dt className="text-[#6B5D50]">Autor PDF</dt>
+                      <dd className="text-right text-[#1C1612]">{pdfMeta.author || '—'}</dd>
                     </div>
                     <div className="flex justify-between gap-2 py-2">
-                      <dt className="text-stone-500">Creador</dt>
-                      <dd className="text-right text-stone-800">{pdfMeta.creator || '—'}</dd>
+                      <dt className="text-[#6B5D50]">Creador</dt>
+                      <dd className="text-right text-[#1C1612]">{pdfMeta.creator || '—'}</dd>
                     </div>
                   </dl>
                 </div>
 
-                <div className="rounded-lg border border-stone-200 bg-white p-5 space-y-3">
-                  <h3 className="text-sm font-semibold text-stone-900">Exportar página a imagen PNG</h3>
+                <div className="rounded-xl border border-[#D8CBB4] bg-[#FFFDF8] p-5 shadow-xs space-y-3">
+                  <h3 className="text-sm font-semibold text-[#1C1612]">Exportar página a imagen PNG</h3>
                   <div className="flex items-center gap-2">
-                    <label className="text-xs text-stone-600">Página:</label>
+                    <label className="text-xs text-[#6B5D50]">Página:</label>
                     <input
                       type="number"
                       min={1}
                       max={activePdf.pageCount}
                       value={exportPngPage}
                       onChange={(e) => setExportPngPage(parseInt(e.target.value, 10) || 1)}
-                      className="w-20 rounded border border-stone-300 px-2.5 py-1.5 font-mono text-xs tabular-nums"
+                      className="w-20 rounded border border-[#D8CBB4] bg-[#FAF5EA]/60 px-2.5 py-1.5 font-mono text-xs tabular-nums"
                     />
-                    <span className="font-mono text-xs text-stone-500">de {activePdf.pageCount}</span>
+                    <span className="font-mono text-xs text-[#6B5D50]">de {activePdf.pageCount}</span>
                   </div>
                   <button
                     type="button"
                     disabled={busy}
                     onClick={handleDownloadPagePng}
-                    className="inline-flex w-full items-center justify-center gap-2 rounded-md border border-stone-300 bg-white px-4 py-2 text-xs font-medium text-stone-700 hover:bg-stone-50"
+                    className="inline-flex w-full items-center justify-center gap-2 rounded-md border border-[#D8CBB4] bg-[#FAF5EA] px-4 py-2 text-xs font-medium text-[#3D3127] hover:bg-[#EFE7D7]"
                   >
                     <ImageIcon className="h-4 w-4" />
                     Descargar página como PNG
@@ -884,9 +926,9 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
                 </div>
               </div>
 
-              <div className="lg:col-span-8 rounded-lg border border-stone-200 bg-white p-5">
-                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-stone-100 pb-4">
-                  <h3 className="text-sm font-semibold text-stone-900">
+              <div className="lg:col-span-8 rounded-xl border border-[#D8CBB4] bg-[#FFFDF8] p-5 shadow-xs">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#EFE7D7] pb-4">
+                  <h3 className="text-sm font-semibold text-[#1C1612]">
                     Extracción de texto (primeras 30 páginas)
                   </h3>
                   <div className="flex flex-wrap items-center gap-2">
@@ -894,7 +936,7 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
                       type="button"
                       disabled={busy}
                       onClick={handleExtractText}
-                      className="inline-flex items-center gap-1.5 rounded-md bg-[#1E3A8A] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#172D6B]"
+                      className="inline-flex items-center gap-1.5 rounded-md bg-[#7C2D12] px-3.5 py-1.5 text-xs font-medium text-[#FFFDF8] hover:bg-[#5F210C]"
                     >
                       {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FileText className="h-3.5 w-3.5" />}
                       Extraer texto
@@ -908,7 +950,7 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
                             extractedText
                           )
                         }
-                        className="inline-flex items-center gap-1.5 rounded-md border border-stone-200 px-3 py-1.5 text-xs font-medium text-stone-700 hover:bg-stone-50"
+                        className="inline-flex items-center gap-1.5 rounded-md border border-[#D8CBB4] bg-[#FAF5EA] px-3 py-1.5 text-xs font-medium text-[#3D3127] hover:bg-[#EFE7D7]"
                       >
                         <Download className="h-3.5 w-3.5" />
                         Descargar .txt
@@ -922,7 +964,7 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
                   value={extractedText}
                   onChange={(e) => setExtractedText(e.target.value)}
                   placeholder="Pulsa «Extraer texto» para leer el contenido del PDF y copiarlo o descargarlo en .txt."
-                  className="mt-4 w-full rounded-md border border-stone-200 bg-stone-50/50 p-3.5 text-xs leading-relaxed text-stone-800 focus:border-[#1E3A8A] focus:outline-none"
+                  className="mt-4 w-full rounded-md border border-[#D8CBB4] bg-[#FAF5EA]/50 p-3.5 text-xs leading-relaxed text-[#1C1612] focus:border-[#7C2D12] focus:outline-none"
                 />
               </div>
             </div>
@@ -930,43 +972,47 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
         </div>
       )}
 
-      {/* Mega PDF Picker Modal */}
+      {/* Repository PDF Picker Modal */}
       {showMegaPicker && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 backdrop-blur-[2px]"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#1C120B]/55 p-4 backdrop-blur-[2px]"
           role="dialog"
           aria-modal="true"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowMegaPicker(false);
+          }}
         >
-          <div className="w-full max-w-2xl rounded-lg border border-stone-200 bg-white shadow-xl">
-            <div className="flex items-center justify-between border-b border-stone-200 px-5 py-4">
-              <h3 className="text-base font-semibold text-stone-900">
-                Seleccionar PDF del repositorio
+          <div className="w-full max-w-2xl rounded-xl border border-[#D8CBB4] bg-[#FFFDF8] shadow-2xl">
+            <div className="flex items-center justify-between border-b border-[#E4DAC8] px-5 py-4">
+              <h3 className="font-serif text-lg font-semibold text-[#1C1612]">
+                Seleccionar PDF del archivo
               </h3>
               <button
                 type="button"
                 onClick={() => setShowMegaPicker(false)}
-                className="text-xs font-medium text-stone-500 hover:text-stone-900"
+                className="rounded p-1.5 text-[#6B5D50] hover:bg-[#EFE7D7]"
+                aria-label="Cerrar selector"
               >
-                Cerrar
+                <X className="h-4 w-4" />
               </button>
             </div>
             <div className="p-5">
               {choirItems.length > 0 && (
-                <div className="mb-3 flex items-center gap-1 rounded-md bg-stone-100 p-1">
+                <div className="mb-3 flex items-center gap-1 rounded-md bg-[#EFE7D7] p-1">
                   <button
                     type="button"
                     onClick={() => setPickerSource('mega')}
                     className={`flex-1 rounded py-1.5 text-xs font-medium transition-colors ${
-                      pickerSource === 'mega' ? 'bg-white text-[#1E3A8A] shadow-xs' : 'text-stone-600'
+                      pickerSource === 'mega' ? 'bg-[#FFFDF8] text-[#7C2D12] shadow-xs' : 'text-[#5A4C40]'
                     }`}
                   >
-                    Libros (Mega)
+                    Librería (Mega)
                   </button>
                   <button
                     type="button"
                     onClick={() => setPickerSource('drive')}
                     className={`flex-1 rounded py-1.5 text-xs font-medium transition-colors ${
-                      pickerSource === 'drive' ? 'bg-white text-[#1E3A8A] shadow-xs' : 'text-stone-600'
+                      pickerSource === 'drive' ? 'bg-[#FFFDF8] text-[#7C2D12] shadow-xs' : 'text-[#5A4C40]'
                     }`}
                   >
                     Coro (Google Drive)
@@ -980,17 +1026,17 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
                 placeholder={
                   pickerSource === 'drive'
                     ? 'Buscar partitura o canto PDF...'
-                    : 'Buscar libro PDF por título o tema...'
+                    : 'Buscar libro PDF por título, autor o tema...'
                 }
-                className="w-full rounded-md border border-stone-300 px-3.5 py-2 text-sm focus:border-[#1E3A8A] focus:outline-none"
+                className="w-full rounded-md border border-[#D8CBB4] bg-[#FAF5EA]/50 px-3.5 py-2 text-sm text-[#1C1612] focus:border-[#7C2D12] focus:outline-none"
                 autoFocus
               />
-              <ul className="mt-4 max-h-80 divide-y divide-stone-100 overflow-y-auto">
+              <ul className="mt-4 max-h-80 divide-y divide-[#EFE7D7] overflow-y-auto">
                 {filteredMegaPdfs.map((item) => (
                   <li key={item.id} className="flex items-center justify-between gap-3 py-2.5">
                     <div className="min-w-0">
-                      <p className="truncate text-sm font-medium text-stone-900">{item.cleanTitle}</p>
-                      <p className="truncate text-xs text-stone-500">
+                      <p className="truncate text-sm font-medium text-[#1C1612]">{item.cleanTitle}</p>
+                      <p className="truncate text-xs text-[#6B5D50]">
                         {item.topic} · {formatBytes(item.size)}
                       </p>
                     </div>
@@ -998,7 +1044,7 @@ export const PdfToolsStudio: React.FC<PdfToolsStudioProps> = ({
                       type="button"
                       disabled={loadingMegaId === item.id}
                       onClick={() => handlePickMegaPdf(item)}
-                      className="whitespace-nowrap shrink-0 rounded-md bg-[#1E3A8A] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#172D6B] disabled:opacity-50"
+                      className="whitespace-nowrap shrink-0 rounded-md bg-[#7C2D12] px-3 py-1.5 text-xs font-medium text-[#FFFDF8] hover:bg-[#5F210C] disabled:opacity-50"
                     >
                       {loadingMegaId === item.id ? 'Cargando...' : 'Abrir'}
                     </button>

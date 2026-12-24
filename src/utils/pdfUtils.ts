@@ -9,11 +9,60 @@ import { fetchMegaFileBytesClient } from './megaClient';
 
 export { pdfjsLib };
 
+// Small in-memory LRU cache to share downloaded PDF bytes across Preview, Citations, and PDF Tools
+const MAX_CACHED_BYTES = 40 * 1024 * 1024; // 40 MB budget
+const pdfBytesCache = new Map<string, Uint8Array>();
+let cachedTotalBytes = 0;
+
+function getCacheKey(item: Pick<CatalogItem, 'id' | 'source' | 'megaUrl'>): string {
+  return `${item.source || 'mega'}:${item.id}`;
+}
+
+function storePdfBytesInMemory(key: string, bytes: Uint8Array) {
+  if (bytes.byteLength > 20 * 1024 * 1024) return; // Skip oversized files
+  if (pdfBytesCache.has(key)) {
+    const old = pdfBytesCache.get(key)!;
+    cachedTotalBytes -= old.byteLength;
+    pdfBytesCache.delete(key);
+  }
+  while (cachedTotalBytes + bytes.byteLength > MAX_CACHED_BYTES && pdfBytesCache.size > 0) {
+    const oldestKey = pdfBytesCache.keys().next().value;
+    if (!oldestKey) break;
+    const oldBytes = pdfBytesCache.get(oldestKey)!;
+    cachedTotalBytes -= oldBytes.byteLength;
+    pdfBytesCache.delete(oldestKey);
+  }
+  pdfBytesCache.set(key, bytes);
+  cachedTotalBytes += bytes.byteLength;
+}
+
+export function cachePdfBytesForItem(item: CatalogItem, bytes: Uint8Array) {
+  storePdfBytesInMemory(getCacheKey(item), bytes);
+}
+
 export async function fetchMegaPdfBytes(nodeId: string, megaUrl: string): Promise<Uint8Array> {
-  return fetchMegaFileBytesClient(nodeId, megaUrl);
+  const key = `mega:${nodeId}`;
+  const hit = pdfBytesCache.get(key);
+  if (hit) {
+    pdfBytesCache.delete(key);
+    pdfBytesCache.set(key, hit);
+    return hit;
+  }
+  const bytes = await fetchMegaFileBytesClient(nodeId, megaUrl);
+  storePdfBytesInMemory(key, bytes);
+  return bytes;
 }
 
 export async function fetchCatalogItemPdfBytes(item: CatalogItem): Promise<Uint8Array> {
+  const key = getCacheKey(item);
+  const hit = pdfBytesCache.get(key);
+  if (hit) {
+    pdfBytesCache.delete(key);
+    pdfBytesCache.set(key, hit);
+    return hit;
+  }
+
+  let bytes: Uint8Array;
   if (item.source === 'drive') {
     const params = new URLSearchParams({
       id: item.id,
@@ -27,9 +76,30 @@ export async function fetchCatalogItemPdfBytes(item: CatalogItem): Promise<Uint8
       );
     }
     const buf = await res.arrayBuffer();
-    return new Uint8Array(buf);
+    bytes = new Uint8Array(buf);
+  } else {
+    bytes = await fetchMegaFileBytesClient(item.id, item.megaUrl);
   }
-  return fetchMegaFileBytesClient(item.id, item.megaUrl);
+
+  storePdfBytesInMemory(key, bytes);
+  return bytes;
+}
+
+export async function destroyPdfProxy(
+  doc: pdfjsLib.PDFDocumentProxy | null | undefined,
+  loadingTask?: pdfjsLib.PDFDocumentLoadingTask | null
+): Promise<void> {
+  try {
+    if (loadingTask) {
+      await loadingTask.destroy();
+    } else if (doc && typeof (doc as any).destroy === 'function') {
+      await (doc as any).destroy();
+    } else if (doc && typeof doc.cleanup === 'function') {
+      await doc.cleanup();
+    }
+  } catch {
+    // ignore cleanup errors on already-disposed documents
+  }
 }
 
 export async function extractPdfTextFromBytes(
@@ -40,27 +110,31 @@ export async function extractPdfTextFromBytes(
   copy.set(bytes);
   const loadingTask = pdfjsLib.getDocument({ data: copy });
   const pdf = await loadingTask.promise;
-  const numPages = pdf.numPages;
-  const limit = Math.min(numPages, maxPages);
-  const chunks: string[] = [];
+  try {
+    const numPages = pdf.numPages;
+    const limit = Math.min(numPages, maxPages);
+    const chunks: string[] = [];
 
-  for (let p = 1; p <= limit; p++) {
-    const page = await pdf.getPage(p);
-    const content = await page.getTextContent();
-    const strings = content.items
-      .map((item: any) => ('str' in item ? item.str : ''))
-      .filter(Boolean);
-    const pageText = strings.join(' ').replace(/\s+/g, ' ').trim();
-    if (pageText) {
-      chunks.push(`--- Página ${p} ---\n${pageText}`);
+    for (let p = 1; p <= limit; p++) {
+      const page = await pdf.getPage(p);
+      const content = await page.getTextContent();
+      const strings = content.items
+        .map((item: any) => ('str' in item ? item.str : ''))
+        .filter(Boolean);
+      const pageText = strings.join(' ').replace(/\s+/g, ' ').trim();
+      if (pageText) {
+        chunks.push(`--- Página ${p} ---\n${pageText}`);
+      }
     }
-  }
 
-  return {
-    text: chunks.join('\n\n'),
-    numPages,
-    pagesExtracted: limit,
-  };
+    return {
+      text: chunks.join('\n\n'),
+      numPages,
+      pagesExtracted: limit,
+    };
+  } finally {
+    await destroyPdfProxy(pdf, loadingTask);
+  }
 }
 
 export async function renderPdfPageToDataUrl(
@@ -188,7 +262,7 @@ export async function stampPdfWithNumbersAndWatermark(
         y: height * 0.45,
         size: fontSize,
         font: fontBold,
-        color: rgb(0.12, 0.23, 0.54),
+        color: rgb(0.32, 0.16, 0.08),
         opacity: Math.max(0.05, Math.min(0.45, options.watermarkOpacity)),
         rotate: degrees(32),
       });
@@ -202,7 +276,7 @@ export async function stampPdfWithNumbersAndWatermark(
         y: 22,
         size: 9,
         font,
-        color: rgb(0.35, 0.35, 0.35),
+        color: rgb(0.35, 0.3, 0.25),
       });
     }
   });
