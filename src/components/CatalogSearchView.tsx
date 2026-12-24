@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import type { CatalogItem, CatalogResponse } from '../types';
 import { formatBytes, normalizeText } from '../utils/citationUtils';
+import { warmMegaStreamNode } from '../utils/megaClient';
 
 const PAGE_SIZE = 48;
 const VIEW_MODE_KEY = 'bsj_catalog_view_mode_v1';
@@ -364,6 +365,8 @@ export const CatalogSearchView: React.FC<CatalogSearchViewProps> = ({
             <img
               src={heroImageSrc}
               alt={heroImageAlt}
+              decoding="async"
+              fetchPriority="high"
               referrerPolicy="no-referrer"
               onError={() => setHeroImgFailed(true)}
               className="pointer-events-none absolute inset-0 h-full w-full object-cover object-center opacity-70"
@@ -550,6 +553,7 @@ export const CatalogSearchView: React.FC<CatalogSearchViewProps> = ({
                   return (
                     <article
                       key={item.id}
+                      onMouseEnter={() => warmMegaStreamNode(item)}
                       className="flex flex-col overflow-hidden rounded-lg border border-[#D8CBB4] bg-[#FFFDF8] transition-shadow hover:shadow-md"
                     >
                       <div className="h-1.5 w-full" style={{ backgroundColor: coverColor }} />
@@ -634,6 +638,7 @@ export const CatalogSearchView: React.FC<CatalogSearchViewProps> = ({
                   return (
                     <article
                       key={item.id}
+                      onMouseEnter={() => warmMegaStreamNode(item)}
                       className="flex items-center justify-between gap-3 px-4 py-2.5 transition-colors hover:bg-[#FAF5EA]/80"
                     >
                       <div className="min-w-0 flex-1">

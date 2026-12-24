@@ -5,13 +5,19 @@ import { PDFDocument, StandardFonts, rgb, degrees } from 'pdf-lib';
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
 import type { CatalogItem } from '../types';
-import { fetchMegaFileBytesClient } from './megaClient';
+import {
+  fetchMegaFileBytesClient,
+  type DownloadProgress,
+  type MegaFetchOptions,
+} from './megaClient';
 
 export { pdfjsLib };
+export type { DownloadProgress };
 
-// Small in-memory LRU cache to share downloaded PDF bytes across Preview, Citations, and PDF Tools
-const MAX_CACHED_BYTES = 40 * 1024 * 1024; // 40 MB budget
+// In-memory LRU cache to share downloaded PDF bytes across Preview, Citations, and PDF Tools
+const MAX_CACHED_BYTES = 48 * 1024 * 1024; // 48 MB budget
 const pdfBytesCache = new Map<string, Uint8Array>();
+const inFlightPdfDownloads = new Map<string, Promise<Uint8Array>>();
 let cachedTotalBytes = 0;
 
 function getCacheKey(item: Pick<CatalogItem, 'id' | 'source' | 'megaUrl'>): string {
@@ -19,7 +25,7 @@ function getCacheKey(item: Pick<CatalogItem, 'id' | 'source' | 'megaUrl'>): stri
 }
 
 function storePdfBytesInMemory(key: string, bytes: Uint8Array) {
-  if (bytes.byteLength > 20 * 1024 * 1024) return; // Skip oversized files
+  if (bytes.byteLength > 24 * 1024 * 1024) return; // Skip oversized files
   if (pdfBytesCache.has(key)) {
     const old = pdfBytesCache.get(key)!;
     cachedTotalBytes -= old.byteLength;
@@ -36,53 +42,108 @@ function storePdfBytesInMemory(key: string, bytes: Uint8Array) {
   cachedTotalBytes += bytes.byteLength;
 }
 
+export function getCachedPdfBytesForItem(
+  item: Pick<CatalogItem, 'id' | 'source' | 'megaUrl'>
+): Uint8Array | null {
+  const key = getCacheKey(item);
+  const hit = pdfBytesCache.get(key);
+  if (!hit) return null;
+  pdfBytesCache.delete(key);
+  pdfBytesCache.set(key, hit);
+  return hit;
+}
+
 export function cachePdfBytesForItem(item: CatalogItem, bytes: Uint8Array) {
   storePdfBytesInMemory(getCacheKey(item), bytes);
 }
 
-export async function fetchMegaPdfBytes(nodeId: string, megaUrl: string): Promise<Uint8Array> {
+export async function fetchMegaPdfBytes(
+  nodeId: string,
+  megaUrl: string,
+  options: MegaFetchOptions = {}
+): Promise<Uint8Array> {
   const key = `mega:${nodeId}`;
   const hit = pdfBytesCache.get(key);
   if (hit) {
     pdfBytesCache.delete(key);
     pdfBytesCache.set(key, hit);
+    options.onProgress?.({ loaded: hit.byteLength, total: hit.byteLength, percent: 100 });
     return hit;
   }
-  const bytes = await fetchMegaFileBytesClient(nodeId, megaUrl);
-  storePdfBytesInMemory(key, bytes);
-  return bytes;
+
+  // Deduplicate simultaneous downloads only when caller isn't providing a cancel signal
+  if (!options.signal && inFlightPdfDownloads.has(key)) {
+    return inFlightPdfDownloads.get(key)!;
+  }
+
+  const promise = fetchMegaFileBytesClient(nodeId, megaUrl, options).then((bytes) => {
+    storePdfBytesInMemory(key, bytes);
+    return bytes;
+  });
+
+  if (!options.signal) {
+    inFlightPdfDownloads.set(key, promise);
+    promise.finally(() => inFlightPdfDownloads.delete(key)).catch(() => {});
+  }
+
+  return promise;
 }
 
-export async function fetchCatalogItemPdfBytes(item: CatalogItem): Promise<Uint8Array> {
+export async function fetchCatalogItemPdfBytes(
+  item: CatalogItem,
+  options: { signal?: AbortSignal; onProgress?: (progress: DownloadProgress) => void } = {}
+): Promise<Uint8Array> {
   const key = getCacheKey(item);
   const hit = pdfBytesCache.get(key);
   if (hit) {
     pdfBytesCache.delete(key);
     pdfBytesCache.set(key, hit);
+    options.onProgress?.({ loaded: hit.byteLength, total: hit.byteLength, percent: 100 });
     return hit;
   }
 
-  let bytes: Uint8Array;
-  if (item.source === 'drive') {
-    const params = new URLSearchParams({
-      id: item.id,
-      name: item.name,
-    });
-    const res = await fetch(`/api/drive/file?${params.toString()}`);
-    if (!res.ok) {
-      const errData = await res.json().catch(() => null);
-      throw new Error(
-        errData?.error || 'No se pudo descargar el PDF desde Google Drive (puede exceder el límite de transferencia).'
-      );
-    }
-    const buf = await res.arrayBuffer();
-    bytes = new Uint8Array(buf);
-  } else {
-    bytes = await fetchMegaFileBytesClient(item.id, item.megaUrl);
+  if (!options.signal && inFlightPdfDownloads.has(key)) {
+    return inFlightPdfDownloads.get(key)!;
   }
 
-  storePdfBytesInMemory(key, bytes);
-  return bytes;
+  const promise = (async () => {
+    let bytes: Uint8Array;
+    if (item.source === 'drive') {
+      const params = new URLSearchParams({
+        id: item.id,
+        name: item.name,
+      });
+      const res = await fetch(`/api/drive/file?${params.toString()}`, {
+        signal: options.signal,
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => null);
+        throw new Error(
+          errData?.error || 'No se pudo descargar el PDF desde Google Drive (puede exceder el límite de transferencia).'
+        );
+      }
+      const buf = await res.arrayBuffer();
+      bytes = new Uint8Array(buf);
+      options.onProgress?.({ loaded: bytes.byteLength, total: bytes.byteLength, percent: 100 });
+    } else {
+      bytes = await fetchMegaFileBytesClient(item.id, item.megaUrl, {
+        megaKey: item.megaKey,
+        size: item.size,
+        signal: options.signal,
+        onProgress: options.onProgress,
+      });
+    }
+
+    storePdfBytesInMemory(key, bytes);
+    return bytes;
+  })();
+
+  if (!options.signal) {
+    inFlightPdfDownloads.set(key, promise);
+    promise.finally(() => inFlightPdfDownloads.delete(key)).catch(() => {});
+  }
+
+  return promise;
 }
 
 export async function destroyPdfProxy(

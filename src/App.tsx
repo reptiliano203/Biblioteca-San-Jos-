@@ -47,6 +47,12 @@ type AppSection = 'catalog' | 'coro' | 'pdf' | 'citations';
 export default function App() {
   const [section, setSection] = useState<AppSection>('catalog');
   const [backdropFailed, setBackdropFailed] = useState(false);
+  const [showIntro, setShowIntro] = useState(true);
+
+  useEffect(() => {
+    const timer = setTimeout(() => setShowIntro(false), 780);
+    return () => clearTimeout(timer);
+  }, []);
 
   // Mega.nz Books Catalog state
   const [megaUrl, setMegaUrl] = useState(DEFAULT_MEGA_URL);
@@ -126,38 +132,37 @@ export default function App() {
 
     setLoadingCatalog(true);
     setCatalogError('');
+    // Prefer warm gzipped backend index first (sub-100ms), fallback to direct browser megajs on static hosts
     try {
-      const rawData = await loadMegaCatalogClient(targetUrl, refresh);
+      const params = new URLSearchParams({
+        url: targetUrl,
+        ...(refresh ? { refresh: '1' } : {}),
+      });
+      const res = await fetch(`/api/mega/catalog?${params.toString()}`);
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        throw new Error('Backend catalog endpoint unavailable');
+      }
+      const rawData = await res.json();
+      if (!res.ok) {
+        throw new Error(rawData.error || 'No se pudo leer la carpeta de Mega.nz.');
+      }
       const data = hydrateCatalogSearchIndex(rawData);
       setCatalog(data);
       setMegaUrl(targetUrl);
       void writeCatalogCache(cacheKey, data);
-    } catch (clientErr: any) {
+    } catch (serverErr: any) {
       try {
-        const params = new URLSearchParams({
-          url: targetUrl,
-          ...(refresh ? { refresh: '1' } : {}),
-        });
-        const res = await fetch(`/api/mega/catalog?${params.toString()}`);
-        const contentType = res.headers.get('content-type') || '';
-        if (!contentType.includes('application/json')) {
-          throw clientErr;
-        }
-        const rawData = await res.json();
-        if (!res.ok) {
-          throw new Error(
-            rawData.error || clientErr?.message || 'No se pudo leer la carpeta de Mega.nz.'
-          );
-        }
+        const rawData = await loadMegaCatalogClient(targetUrl, refresh);
         const data = hydrateCatalogSearchIndex(rawData);
         setCatalog(data);
         setMegaUrl(targetUrl);
         void writeCatalogCache(cacheKey, data);
-      } catch (err: any) {
+      } catch (clientErr: any) {
         if (!servedFromCache) {
-          setCatalogError(clientErr?.message || err?.message || 'Error al conectar con Mega.nz.');
+          setCatalogError(clientErr?.message || serverErr?.message || 'Error al conectar con Mega.nz.');
         } else {
-          setCatalogError(clientErr?.message || err?.message || 'No se pudo actualizar.');
+          setCatalogError(clientErr?.message || serverErr?.message || 'No se pudo actualizar.');
         }
       }
     } finally {
@@ -268,13 +273,26 @@ export default function App() {
   };
 
   return (
-    <div className="relative flex min-h-screen flex-col text-[#1C1612]">
+    <div className="bsj-page-enter relative flex min-h-screen flex-col text-[#1C1612]">
+      {showIntro && (
+        <div
+          aria-hidden="true"
+          className="bsj-intro-overlay pointer-events-none fixed inset-0 z-[100] flex flex-col items-center justify-center bg-[#231710]"
+        >
+          <span className="bsj-intro-wordmark font-serif text-2xl font-semibold tracking-tight text-[#FAF6EE] sm:text-3xl">
+            Biblioteca San José
+          </span>
+          <span className="bsj-intro-rule mt-3 h-px w-28 bg-[#D4AF6A]" />
+        </div>
+      )}
+
       {/* Fixed atmospheric background of classic bookshelves */}
       <div aria-hidden="true" className="library-backdrop-layer pointer-events-none fixed inset-0 -z-10 overflow-hidden">
         {!backdropFailed && (
           <img
             src={BACKDROP_IMG}
             alt=""
+            decoding="async"
             referrerPolicy="no-referrer"
             onError={() => setBackdropFailed(true)}
             className="h-full w-full scale-105 object-cover object-center blur-[2px]"

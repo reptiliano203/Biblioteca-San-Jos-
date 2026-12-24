@@ -1,4 +1,5 @@
 import { DEFAULT_DRIVE_URL, loadDriveCatalog } from '../../lib/driveIndexer.ts';
+import { sendCompressedJson } from '../../lib/httpUtils.ts';
 
 export default async function handler(req: any, res: any) {
   if (req.method !== 'GET') {
@@ -16,16 +17,11 @@ export default async function handler(req: any, res: any) {
     const payload = await loadDriveCatalog(rawUrl, forceRefresh);
     const etag = `W/"drive-${payload.totalFiles}-${payload.totalFolders}-${payload.fetchedAt}"`;
 
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Cache-Control', 'public, s-maxage=1800, stale-while-revalidate=3600');
-    res.setHeader('ETag', etag);
-
-    if (!forceRefresh && req.headers?.['if-none-match'] === etag) {
-      res.status(304).end();
-      return;
-    }
-
-    res.status(200).json(payload);
+    sendCompressedJson(req, res, payload, {
+      etag,
+      cacheControl: 'public, s-maxage=1800, stale-while-revalidate=3600',
+      forceRefresh,
+    });
   } catch (error: any) {
     console.error('Vercel drive catalog error:', error);
     res.status(500).json({

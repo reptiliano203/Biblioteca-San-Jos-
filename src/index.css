@@ -39,9 +39,73 @@
   background-color: #2c1e15;
 }
 
+@keyframes bsj-curtain-exit {
+  0%, 48% {
+    opacity: 1;
+    visibility: visible;
+  }
+  100% {
+    opacity: 0;
+    visibility: hidden;
+  }
+}
+
+@keyframes bsj-wordmark-rise {
+  0% {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  35%, 100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes bsj-rule-expand {
+  0% {
+    transform: scaleX(0);
+    opacity: 0.4;
+  }
+  45%, 100% {
+    transform: scaleX(1);
+    opacity: 1;
+  }
+}
+
+@keyframes bsj-page-enter {
+  0% {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.bsj-intro-overlay {
+  animation: bsj-curtain-exit 720ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.bsj-intro-wordmark {
+  animation: bsj-wordmark-rise 460ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.bsj-intro-rule {
+  transform-origin: center;
+  animation: bsj-rule-expand 520ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.bsj-page-enter {
+  animation: bsj-page-enter 380ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;
     transition-duration: 0.01ms !important;
+  }
+  .bsj-intro-overlay {
+    display: none;
   }
 }

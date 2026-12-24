@@ -17,6 +17,7 @@ export interface CatalogItem {
   driveUrl?: string;
   lastModified?: string;
   searchIndex?: string;
+  megaKey?: string;
 }
 
 export interface FacetCount {

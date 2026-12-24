@@ -15,13 +15,20 @@ import {
   Copy,
   Check,
   Maximize2,
+  RotateCcw,
 } from 'lucide-react';
 import type { CatalogItem } from '../types';
 import { formatBytes } from '../utils/citationUtils';
-import { downloadMegaFileToDisk, fetchMegaFileBytesClient } from '../utils/megaClient';
+import {
+  buildMegaStreamUrl,
+  downloadMegaFileToDisk,
+  fetchMegaFileBytesClient,
+  type DownloadProgress,
+} from '../utils/megaClient';
 import {
   destroyPdfProxy,
   fetchMegaPdfBytes,
+  getCachedPdfBytesForItem,
   pdfjsLib,
 } from '../utils/pdfUtils';
 
@@ -46,14 +53,18 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [pdfBytes, setPdfBytes] = useState<Uint8Array | null>(null);
   const [pdfBlobUrl, setPdfBlobUrl] = useState('');
+  const [streamPdfUrl, setStreamPdfUrl] = useState('');
+  const [iframeReady, setIframeReady] = useState(false);
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
   const [numPages, setNumPages] = useState(0);
   const [currentPage, setCurrentPage] = useState(1);
   const [scale, setScale] = useState(1.2);
   const [loading, setLoading] = useState(false);
+  const [progress, setProgress] = useState<DownloadProgress | null>(null);
   const [downloading, setDownloading] = useState(false);
   const [mediaObjectUrl, setMediaObjectUrl] = useState('');
   const [error, setError] = useState('');
+  const [retryToken, setRetryToken] = useState(0);
   const [viewMode, setViewMode] = useState<PdfViewMode>(() => {
     try {
       const saved = localStorage.getItem(PDF_MODE_KEY);
@@ -98,43 +109,118 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [item, onClose, isDrive, isPdf, viewMode, numPages]);
 
-  // Fetch file bytes & prepare instant Blob URL (for PDF, Audio, Image)
+  // Reset per item
   useEffect(() => {
-    if (!item) return;
     setPdfBytes(null);
     setPdfBlobUrl('');
+    setStreamPdfUrl('');
+    setIframeReady(false);
     setPdfDoc(null);
     setNumPages(0);
     setCurrentPage(1);
     setPageText('');
     setError('');
+    setProgress(null);
     setMediaObjectUrl('');
+  }, [item, retryToken]);
 
-    if (item.source === 'drive') return;
+  // Fast Progressive Streaming for Mega PDFs in 'native' mode (opens Page 1 via HTTP 206 without downloading full book!)
+  useEffect(() => {
+    if (!item || isDrive) return;
     if (!isPdf && !isAudio && !isImage) return;
 
+    const abortController = new AbortController();
     let cancelled = false;
     let createdBlobUrl = '';
 
     (async () => {
+      // Instant RAM cache hit for PDFs
+      if (isPdf) {
+        const cached = getCachedPdfBytesForItem(item);
+        if (cached) {
+          setPdfBytes(cached);
+          const blob = new Blob([cached.slice()], { type: 'application/pdf' });
+          createdBlobUrl = URL.createObjectURL(blob);
+          setPdfBlobUrl(createdBlobUrl);
+          setLoading(false);
+          return;
+        }
+      }
+
+      // When user wants native PDF view (or audio/image), prefer instant HTTP 206 Range streaming!
+      if ((isPdf && viewMode === 'native') || isAudio || isImage) {
+        setLoading(true);
+        setError('');
+        const streamUrl = buildMegaStreamUrl(item);
+
+        try {
+          const headRes = await fetch(streamUrl, {
+            method: 'HEAD',
+            signal: abortController.signal,
+          });
+          if (cancelled) return;
+
+          const ct = (headRes.headers.get('content-type') || '').toLowerCase();
+          if (headRes.ok && !ct.includes('text/html')) {
+            if (isPdf) {
+              setStreamPdfUrl(`${streamUrl}#view=FitH&toolbar=1`);
+              setIframeReady(false);
+            } else {
+              setMediaObjectUrl(streamUrl);
+            }
+            setLoading(false);
+            return;
+          }
+          if (headRes.status === 429) {
+            throw new Error(
+              'Mega alcanzó temporalmente el límite de transferencia. Intenta en unos minutos.'
+            );
+          }
+        } catch (err: any) {
+          if (cancelled || err?.name === 'AbortError') return;
+          if (String(err?.message || '').includes('límite de transferencia')) {
+            setError(err.message);
+            setLoading(false);
+            return;
+          }
+          // Fall through to direct client megajs download
+        }
+      }
+
+      // Fallback (e.g. static hosting without /api/mega/stream) or canvas/text mode needing full PDF bytes
+      if (isPdf && (pdfBytes || streamPdfUrl) && viewMode === 'native') {
+        return;
+      }
+
       setLoading(true);
+      setError('');
+      setProgress({ loaded: 0, total: item.size || 0, percent: 0 });
       try {
         if (isPdf) {
-          const bytes = await fetchMegaPdfBytes(item.id, item.megaUrl);
+          const bytes = await fetchMegaPdfBytes(item.id, item.megaUrl, {
+            megaKey: item.megaKey,
+            size: item.size,
+            signal: abortController.signal,
+            onProgress: (p) => {
+              if (!cancelled) setProgress(p);
+            },
+          });
           if (cancelled) return;
           setPdfBytes(bytes);
 
-          const copy = new Uint8Array(bytes.byteLength);
-          copy.set(bytes);
-          createdBlobUrl = URL.createObjectURL(
-            new Blob([copy.buffer], { type: 'application/pdf' })
-          );
+          const blob = new Blob([bytes.slice()], { type: 'application/pdf' });
+          createdBlobUrl = URL.createObjectURL(blob);
           setPdfBlobUrl(createdBlobUrl);
         } else if (isAudio || isImage) {
-          const bytes = await fetchMegaFileBytesClient(item.id, item.megaUrl);
+          const bytes = await fetchMegaFileBytesClient(item.id, item.megaUrl, {
+            megaKey: item.megaKey,
+            size: item.size,
+            signal: abortController.signal,
+            onProgress: (p) => {
+              if (!cancelled) setProgress(p);
+            },
+          });
           if (cancelled) return;
-          const copy = new Uint8Array(bytes.byteLength);
-          copy.set(bytes);
           const mime = isAudio
             ? ext === 'wav'
               ? 'audio/wav'
@@ -148,11 +234,11 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
               : ext === 'webp'
                 ? 'image/webp'
                 : 'image/jpeg';
-          createdBlobUrl = URL.createObjectURL(new Blob([copy.buffer], { type: mime }));
+          createdBlobUrl = URL.createObjectURL(new Blob([bytes.slice()], { type: mime }));
           setMediaObjectUrl(createdBlobUrl);
         }
       } catch (err: any) {
-        if (!cancelled) {
+        if (!cancelled && err?.name !== 'AbortError') {
           setError(err?.message || 'No se pudo cargar la vista previa.');
         }
       } finally {
@@ -162,11 +248,52 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
 
     return () => {
       cancelled = true;
+      abortController.abort();
       if (createdBlobUrl) {
         URL.revokeObjectURL(createdBlobUrl);
       }
     };
-  }, [item, isPdf, isAudio, isImage, ext]);
+  }, [item, isDrive, isPdf, isAudio, isImage, ext, retryToken]);
+
+  // Lazily fetch PDF bytes if user switches from streaming native mode to 'canvas' or 'text'
+  useEffect(() => {
+    if (!item || isDrive || !isPdf || viewMode === 'native' || pdfBytes) return;
+    const abortController = new AbortController();
+    let cancelled = false;
+
+    (async () => {
+      const cached = getCachedPdfBytesForItem(item);
+      if (cached) {
+        setPdfBytes(cached);
+        return;
+      }
+      setLoading(true);
+      setError('');
+      setProgress({ loaded: 0, total: item.size || 0, percent: 0 });
+      try {
+        const bytes = await fetchMegaPdfBytes(item.id, item.megaUrl, {
+          megaKey: item.megaKey,
+          size: item.size,
+          signal: abortController.signal,
+          onProgress: (p) => {
+            if (!cancelled) setProgress(p);
+          },
+        });
+        if (!cancelled) setPdfBytes(bytes);
+      } catch (err: any) {
+        if (!cancelled && err?.name !== 'AbortError') {
+          setError(err?.message || 'No se pudo cargar el contenido del PDF.');
+        }
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      abortController.abort();
+    };
+  }, [item, isDrive, isPdf, viewMode, pdfBytes]);
 
   // Lazily parse PDF with pdf.js only when user enters canvas or text mode
   useEffect(() => {
@@ -177,9 +304,7 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
 
     (async () => {
       try {
-        const copy = new Uint8Array(pdfBytes.byteLength);
-        copy.set(pdfBytes);
-        loadingTask = pdfjsLib.getDocument({ data: copy });
+        loadingTask = pdfjsLib.getDocument({ data: pdfBytes.slice() });
         const doc = await loadingTask.promise;
         if (cancelled) {
           await destroyPdfProxy(doc, loadingTask);
@@ -245,7 +370,6 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
           renderTask = page.render({ canvasContext: ctx, viewport, canvas });
           await renderTask.promise;
 
-          // Prefetch adjacent page metadata to speed up next/prev flipping
           if (!cancelled && currentPage < pdfDoc.numPages) {
             void pdfDoc.getPage(currentPage + 1).catch(() => {});
           }
@@ -266,6 +390,10 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
   }, [pdfDoc, currentPage, scale, viewMode, isPdf]);
 
   if (!item) return null;
+
+  const activeNativeSrc = pdfBlobUrl
+    ? `${pdfBlobUrl}#view=FitH&toolbar=1`
+    : streamPdfUrl;
 
   const handleFitWidth = async () => {
     if (!pdfDoc || !containerRef.current) return;
@@ -312,6 +440,32 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
       setDownloading(false);
     }
   };
+
+  const renderProgressBlock = (label: string) => (
+    <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-[#4A3D32]">
+      <Loader2 className="h-7 w-7 animate-spin text-[#7C2D12]" />
+      <p className="text-sm font-medium">{label}</p>
+      {progress && progress.total > 0 && progress.loaded > 0 ? (
+        <div className="w-60 space-y-1.5">
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#DFD3BF]">
+            <div
+              className="h-full rounded-full bg-[#7C2D12] transition-all duration-150"
+              style={{ width: `${Math.max(4, progress.percent)}%` }}
+            />
+          </div>
+          <p className="text-center font-mono text-[11px] tabular-nums text-[#6B5D50]">
+            {formatBytes(progress.loaded)} / {formatBytes(progress.total)} ({progress.percent}%)
+          </p>
+        </div>
+      ) : (
+        item.size > 0 && (
+          <p className="font-mono text-xs tabular-nums text-[#6B5D50]">
+            {formatBytes(item.size)}
+          </p>
+        )
+      )}
+    </div>
+  );
 
   return (
     <div
@@ -384,7 +538,7 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
         </div>
 
         {/* Fast PDF Mode Toolbar (Mega PDFs) */}
-        {!isDrive && isPdf && !loading && !error && pdfBytes && (
+        {!isDrive && isPdf && !error && (activeNativeSrc || pdfBytes) && (
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E4DAC8] bg-[#EFE7D7]/80 px-5 py-2">
             <div className="flex items-center gap-0.5 rounded-md bg-[#E4DAC8] p-0.5">
               <button
@@ -499,29 +653,42 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
             </div>
           ) : isPdf ? (
             loading ? (
-              <div className="flex h-full flex-col items-center justify-center gap-2 text-[#4A3D32]">
-                <Loader2 className="h-7 w-7 animate-spin text-[#7C2D12]" />
-                <p className="text-sm font-medium">Abriendo PDF...</p>
-                <p className="font-mono text-xs tabular-nums text-[#6B5D50]">{formatBytes(item.size)}</p>
-              </div>
+              renderProgressBlock('Abriendo PDF...')
             ) : error ? (
               <div className="mx-auto mt-10 max-w-md rounded-lg border border-red-200 bg-[#FFFDF8] p-5 text-center">
                 <p className="text-sm font-medium text-red-700">{error}</p>
-                <button
-                  type="button"
-                  disabled={downloading}
-                  onClick={handleDirectDownload}
-                  className="mt-3 inline-flex items-center gap-2 rounded-md bg-[#7C2D12] px-4 py-2 text-xs font-medium text-[#FFFDF8] disabled:opacity-60"
-                >
-                  <Download className="h-3.5 w-3.5" />
-                  Descargar
-                </button>
+                <div className="mt-3 flex items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setRetryToken((t) => t + 1)}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[#D8CBB4] bg-[#FAF5EA] px-3.5 py-2 text-xs font-medium text-[#3D3127] hover:bg-[#EFE7D7]"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    Reintentar
+                  </button>
+                  <button
+                    type="button"
+                    disabled={downloading}
+                    onClick={handleDirectDownload}
+                    className="inline-flex items-center gap-1.5 rounded-md bg-[#7C2D12] px-4 py-2 text-xs font-medium text-[#FFFDF8] disabled:opacity-60"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    Descargar
+                  </button>
+                </div>
               </div>
-            ) : viewMode === 'native' && pdfBlobUrl ? (
-              <div className="h-full min-h-[520px] w-full overflow-hidden rounded-md border border-[#D8CBB4] bg-white shadow-xs">
+            ) : viewMode === 'native' && activeNativeSrc ? (
+              <div className="relative h-full min-h-[520px] w-full overflow-hidden rounded-md border border-[#D8CBB4] bg-white shadow-xs">
+                {streamPdfUrl && !pdfBlobUrl && !iframeReady && (
+                  <div className="pointer-events-none absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 bg-[#FFFDF8]/90 text-[#4A3D32]">
+                    <Loader2 className="h-6 w-6 animate-spin text-[#7C2D12]" />
+                    <p className="text-xs font-medium">Cargando primeras páginas...</p>
+                  </div>
+                )}
                 <iframe
                   title={item.cleanTitle}
-                  src={`${pdfBlobUrl}#view=FitH&toolbar=1`}
+                  src={activeNativeSrc}
+                  onLoad={() => setIframeReady(true)}
                   className="h-full w-full border-0"
                 />
               </div>
@@ -563,10 +730,7 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
             <div className="mx-auto mt-10 max-w-xl rounded-lg border border-[#E4DAC8] bg-[#FFFDF8] p-6 shadow-xs">
               <h3 className="font-serif text-lg font-semibold text-[#1C1612]">{item.cleanTitle}</h3>
               {loading ? (
-                <div className="mt-4 flex items-center gap-2 text-xs text-[#6B5D50]">
-                  <Loader2 className="h-4 w-4 animate-spin text-[#7C2D12]" />
-                  Cargando audio...
-                </div>
+                <div className="mt-4">{renderProgressBlock('Cargando audio...')}</div>
               ) : error ? (
                 <p className="mt-3 text-xs text-red-600">{error}</p>
               ) : (
@@ -576,10 +740,7 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
           ) : isImage ? (
             <div className="flex justify-center">
               {loading ? (
-                <div className="flex items-center gap-2 py-12 text-xs text-[#6B5D50]">
-                  <Loader2 className="h-4 w-4 animate-spin text-[#7C2D12]" />
-                  Cargando imagen...
-                </div>
+                renderProgressBlock('Cargando imagen...')
               ) : error ? (
                 <p className="text-xs text-red-600">{error}</p>
               ) : (
