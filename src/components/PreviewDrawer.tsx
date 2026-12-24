@@ -39,7 +39,7 @@ interface PreviewDrawerProps {
   onSendToPdfTools: (item: CatalogItem, bytes?: Uint8Array) => void;
 }
 
-type PdfViewMode = 'native' | 'canvas' | 'text';
+type PdfViewMode = 'canvas' | 'text';
 
 const PDF_MODE_KEY = 'bsj_pdf_view_mode_v1';
 
@@ -52,14 +52,12 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [pdfBytes, setPdfBytes] = useState<Uint8Array | null>(null);
-  const [pdfBlobUrl, setPdfBlobUrl] = useState('');
-  const [streamPdfUrl, setStreamPdfUrl] = useState('');
-  const [iframeReady, setIframeReady] = useState(false);
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
   const [numPages, setNumPages] = useState(0);
   const [currentPage, setCurrentPage] = useState(1);
   const [scale, setScale] = useState(1.2);
   const [loading, setLoading] = useState(false);
+  const [renderingPage, setRenderingPage] = useState(false);
   const [progress, setProgress] = useState<DownloadProgress | null>(null);
   const [downloading, setDownloading] = useState(false);
   const [mediaObjectUrl, setMediaObjectUrl] = useState('');
@@ -68,11 +66,11 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
   const [viewMode, setViewMode] = useState<PdfViewMode>(() => {
     try {
       const saved = localStorage.getItem(PDF_MODE_KEY);
-      if (saved === 'canvas' || saved === 'native' || saved === 'text') return saved;
+      if (saved === 'text') return 'text';
     } catch {
       // ignore storage errors
     }
-    return 'native';
+    return 'canvas';
   });
   const [pageText, setPageText] = useState('');
   const [copiedText, setCopiedText] = useState(false);
@@ -98,7 +96,7 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
         onClose();
         return;
       }
-      if (!isDrive && isPdf && viewMode !== 'native' && numPages > 0) {
+      if (!isDrive && isPdf && numPages > 0) {
         const target = e.target as HTMLElement | null;
         if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
         if (e.key === 'ArrowLeft') setCurrentPage((p) => Math.max(1, p - 1));
@@ -107,14 +105,11 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [item, onClose, isDrive, isPdf, viewMode, numPages]);
+  }, [item, onClose, isDrive, isPdf, numPages]);
 
   // Reset per item
   useEffect(() => {
     setPdfBytes(null);
-    setPdfBlobUrl('');
-    setStreamPdfUrl('');
-    setIframeReady(false);
     setPdfDoc(null);
     setNumPages(0);
     setCurrentPage(1);
@@ -124,7 +119,7 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
     setMediaObjectUrl('');
   }, [item, retryToken]);
 
-  // Fast Progressive Streaming for Mega PDFs in 'native' mode (opens Page 1 via HTTP 206 without downloading full book!)
+  // Load Mega PDFs fast with pdf.js HTTP 206 Range streaming (instant Page 1!) + fallback to megajs bytes
   useEffect(() => {
     if (!item || isDrive) return;
     if (!isPdf && !isAudio && !isImage) return;
@@ -132,27 +127,37 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
     const abortController = new AbortController();
     let cancelled = false;
     let createdBlobUrl = '';
+    let loadedDoc: pdfjsLib.PDFDocumentProxy | null = null;
+    let loadingTask: pdfjsLib.PDFDocumentLoadingTask | null = null;
 
     (async () => {
-      // Instant RAM cache hit for PDFs
+      setLoading(true);
+      setError('');
+
       if (isPdf) {
+        // 1. Instant RAM cache hit
         const cached = getCachedPdfBytesForItem(item);
         if (cached) {
-          setPdfBytes(cached);
-          const blob = new Blob([cached.slice()], { type: 'application/pdf' });
-          createdBlobUrl = URL.createObjectURL(blob);
-          setPdfBlobUrl(createdBlobUrl);
-          setLoading(false);
-          return;
+          try {
+            setPdfBytes(cached);
+            loadingTask = pdfjsLib.getDocument({ data: cached.slice() });
+            const doc = await loadingTask.promise;
+            if (cancelled) {
+              await destroyPdfProxy(doc, loadingTask);
+              return;
+            }
+            loadedDoc = doc;
+            setPdfDoc(doc);
+            setNumPages(doc.numPages);
+            setLoading(false);
+            return;
+          } catch {
+            // Fall through to fresh stream/download if cached bytes were invalid
+          }
         }
-      }
 
-      // When user wants native PDF view (or audio/image), prefer instant HTTP 206 Range streaming!
-      if ((isPdf && viewMode === 'native') || isAudio || isImage) {
-        setLoading(true);
-        setError('');
+        // 2. Fast progressive Range streaming via pdf.js (64 KB chunks — even 300 MB books open Page 1 quickly!)
         const streamUrl = buildMegaStreamUrl(item);
-
         try {
           const headRes = await fetch(streamUrl, {
             method: 'HEAD',
@@ -161,20 +166,28 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
           if (cancelled) return;
 
           const ct = (headRes.headers.get('content-type') || '').toLowerCase();
-          if (headRes.ok && !ct.includes('text/html')) {
-            if (isPdf) {
-              setStreamPdfUrl(`${streamUrl}#view=FitH&toolbar=1`);
-              setIframeReady(false);
-            } else {
-              setMediaObjectUrl(streamUrl);
-            }
-            setLoading(false);
-            return;
-          }
           if (headRes.status === 429) {
             throw new Error(
               'Mega alcanzó temporalmente el límite de transferencia. Intenta en unos minutos.'
             );
+          }
+          if (headRes.ok && !ct.includes('text/html')) {
+            loadingTask = pdfjsLib.getDocument({
+              url: streamUrl,
+              rangeChunkSize: 65536,
+              disableAutoFetch: true,
+              disableStream: true,
+            });
+            const doc = await loadingTask.promise;
+            if (cancelled) {
+              await destroyPdfProxy(doc, loadingTask);
+              return;
+            }
+            loadedDoc = doc;
+            setPdfDoc(doc);
+            setNumPages(doc.numPages);
+            setLoading(false);
+            return;
           }
         } catch (err: any) {
           if (cancelled || err?.name === 'AbortError') return;
@@ -183,20 +196,17 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
             setLoading(false);
             return;
           }
-          // Fall through to direct client megajs download
+          if (loadingTask) {
+            await destroyPdfProxy(loadedDoc, loadingTask);
+            loadingTask = null;
+            loadedDoc = null;
+          }
+          // Fall through to direct megajs download
         }
-      }
 
-      // Fallback (e.g. static hosting without /api/mega/stream) or canvas/text mode needing full PDF bytes
-      if (isPdf && (pdfBytes || streamPdfUrl) && viewMode === 'native') {
-        return;
-      }
-
-      setLoading(true);
-      setError('');
-      setProgress({ loaded: 0, total: item.size || 0, percent: 0 });
-      try {
-        if (isPdf) {
+        // 3. Fallback: direct browser megajs download with progress & zero folder reload
+        setProgress({ loaded: 0, total: item.size || 0, percent: 0 });
+        try {
           const bytes = await fetchMegaPdfBytes(item.id, item.megaUrl, {
             megaKey: item.megaKey,
             size: item.size,
@@ -208,35 +218,69 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
           if (cancelled) return;
           setPdfBytes(bytes);
 
-          const blob = new Blob([bytes.slice()], { type: 'application/pdf' });
-          createdBlobUrl = URL.createObjectURL(blob);
-          setPdfBlobUrl(createdBlobUrl);
-        } else if (isAudio || isImage) {
-          const bytes = await fetchMegaFileBytesClient(item.id, item.megaUrl, {
-            megaKey: item.megaKey,
-            size: item.size,
-            signal: abortController.signal,
-            onProgress: (p) => {
-              if (!cancelled) setProgress(p);
-            },
-          });
-          if (cancelled) return;
-          const mime = isAudio
-            ? ext === 'wav'
-              ? 'audio/wav'
-              : ext === 'ogg'
-                ? 'audio/ogg'
-                : ext === 'm4a'
-                  ? 'audio/mp4'
-                  : 'audio/mpeg'
-            : ext === 'png'
-              ? 'image/png'
-              : ext === 'webp'
-                ? 'image/webp'
-                : 'image/jpeg';
-          createdBlobUrl = URL.createObjectURL(new Blob([bytes.slice()], { type: mime }));
-          setMediaObjectUrl(createdBlobUrl);
+          loadingTask = pdfjsLib.getDocument({ data: bytes.slice() });
+          const doc = await loadingTask.promise;
+          if (cancelled) {
+            await destroyPdfProxy(doc, loadingTask);
+            return;
+          }
+          loadedDoc = doc;
+          setPdfDoc(doc);
+          setNumPages(doc.numPages);
+        } catch (err: any) {
+          if (!cancelled && err?.name !== 'AbortError') {
+            setError(err?.message || 'No se pudo cargar la vista previa.');
+          }
+        } finally {
+          if (!cancelled) setLoading(false);
         }
+        return;
+      }
+
+      // Audio or Image preview
+      const streamUrl = buildMegaStreamUrl(item);
+      try {
+        const headRes = await fetch(streamUrl, {
+          method: 'HEAD',
+          signal: abortController.signal,
+        });
+        if (cancelled) return;
+        const ct = (headRes.headers.get('content-type') || '').toLowerCase();
+        if (headRes.ok && !ct.includes('text/html')) {
+          setMediaObjectUrl(streamUrl);
+          setLoading(false);
+          return;
+        }
+      } catch (err: any) {
+        if (cancelled || err?.name === 'AbortError') return;
+      }
+
+      setProgress({ loaded: 0, total: item.size || 0, percent: 0 });
+      try {
+        const bytes = await fetchMegaFileBytesClient(item.id, item.megaUrl, {
+          megaKey: item.megaKey,
+          size: item.size,
+          signal: abortController.signal,
+          onProgress: (p) => {
+            if (!cancelled) setProgress(p);
+          },
+        });
+        if (cancelled) return;
+        const mime = isAudio
+          ? ext === 'wav'
+            ? 'audio/wav'
+            : ext === 'ogg'
+              ? 'audio/ogg'
+              : ext === 'm4a'
+                ? 'audio/mp4'
+                : 'audio/mpeg'
+          : ext === 'png'
+            ? 'image/png'
+            : ext === 'webp'
+              ? 'image/webp'
+              : 'image/jpeg';
+        createdBlobUrl = URL.createObjectURL(new Blob([bytes.slice()], { type: mime }));
+        setMediaObjectUrl(createdBlobUrl);
       } catch (err: any) {
         if (!cancelled && err?.name !== 'AbortError') {
           setError(err?.message || 'No se pudo cargar la vista previa.');
@@ -252,90 +296,20 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
       if (createdBlobUrl) {
         URL.revokeObjectURL(createdBlobUrl);
       }
-    };
-  }, [item, isDrive, isPdf, isAudio, isImage, ext, retryToken]);
-
-  // Lazily fetch PDF bytes if user switches from streaming native mode to 'canvas' or 'text'
-  useEffect(() => {
-    if (!item || isDrive || !isPdf || viewMode === 'native' || pdfBytes) return;
-    const abortController = new AbortController();
-    let cancelled = false;
-
-    (async () => {
-      const cached = getCachedPdfBytesForItem(item);
-      if (cached) {
-        setPdfBytes(cached);
-        return;
-      }
-      setLoading(true);
-      setError('');
-      setProgress({ loaded: 0, total: item.size || 0, percent: 0 });
-      try {
-        const bytes = await fetchMegaPdfBytes(item.id, item.megaUrl, {
-          megaKey: item.megaKey,
-          size: item.size,
-          signal: abortController.signal,
-          onProgress: (p) => {
-            if (!cancelled) setProgress(p);
-          },
-        });
-        if (!cancelled) setPdfBytes(bytes);
-      } catch (err: any) {
-        if (!cancelled && err?.name !== 'AbortError') {
-          setError(err?.message || 'No se pudo cargar el contenido del PDF.');
-        }
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-      abortController.abort();
-    };
-  }, [item, isDrive, isPdf, viewMode, pdfBytes]);
-
-  // Lazily parse PDF with pdf.js only when user enters canvas or text mode
-  useEffect(() => {
-    if (!pdfBytes || isDrive || !isPdf || viewMode === 'native') return;
-    let cancelled = false;
-    let loadedDoc: pdfjsLib.PDFDocumentProxy | null = null;
-    let loadingTask: pdfjsLib.PDFDocumentLoadingTask | null = null;
-
-    (async () => {
-      try {
-        loadingTask = pdfjsLib.getDocument({ data: pdfBytes.slice() });
-        const doc = await loadingTask.promise;
-        if (cancelled) {
-          await destroyPdfProxy(doc, loadingTask);
-          return;
-        }
-        loadedDoc = doc;
-        setPdfDoc(doc);
-        setNumPages(doc.numPages);
-      } catch (err: any) {
-        if (!cancelled) {
-          setError(err?.message || 'Error al procesar páginas del PDF.');
-        }
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-      setPdfDoc(null);
       if (loadedDoc || loadingTask) {
         void destroyPdfProxy(loadedDoc, loadingTask);
       }
     };
-  }, [pdfBytes, isDrive, isPdf, viewMode]);
+  }, [item, isDrive, isPdf, isAudio, isImage, ext, retryToken]);
 
   // Render active page cleanly on canvas + extract text only when needed
   useEffect(() => {
-    if (!pdfDoc || !isPdf || viewMode === 'native') return;
+    if (!pdfDoc || !isPdf) return;
     let cancelled = false;
     let renderTask: any = null;
 
     (async () => {
+      setRenderingPage(true);
       try {
         const page = await pdfDoc.getPage(currentPage);
         if (cancelled) return;
@@ -378,6 +352,8 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
         if (!cancelled && err?.name !== 'RenderingCancelledException') {
           console.error('Render page error:', err);
         }
+      } finally {
+        if (!cancelled) setRenderingPage(false);
       }
     })();
 
@@ -390,10 +366,6 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
   }, [pdfDoc, currentPage, scale, viewMode, isPdf]);
 
   if (!item) return null;
-
-  const activeNativeSrc = pdfBlobUrl
-    ? `${pdfBlobUrl}#view=FitH&toolbar=1`
-    : streamPdfUrl;
 
   const handleFitWidth = async () => {
     if (!pdfDoc || !containerRef.current) return;
@@ -422,13 +394,15 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
       a.remove();
       return;
     }
-    if (pdfBlobUrl && isPdf) {
+    if (pdfBytes && isPdf) {
+      const blobUrl = URL.createObjectURL(new Blob([pdfBytes.slice()], { type: 'application/pdf' }));
       const a = document.createElement('a');
-      a.href = pdfBlobUrl;
+      a.href = blobUrl;
       a.download = item.name;
       document.body.appendChild(a);
       a.click();
       a.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 4000);
       return;
     }
     setDownloading(true);
@@ -537,19 +511,10 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
           </div>
         </div>
 
-        {/* Fast PDF Mode Toolbar (Mega PDFs) */}
-        {!isDrive && isPdf && !error && (activeNativeSrc || pdfBytes) && (
+        {/* PDF Toolbar: only Páginas and Texto */}
+        {!isDrive && isPdf && !error && pdfDoc && (
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E4DAC8] bg-[#EFE7D7]/80 px-5 py-2">
             <div className="flex items-center gap-0.5 rounded-md bg-[#E4DAC8] p-0.5">
-              <button
-                type="button"
-                onClick={() => setViewMode('native')}
-                className={`whitespace-nowrap shrink-0 rounded px-2.5 py-1 text-xs font-medium transition-colors ${
-                  viewMode === 'native' ? 'bg-[#FFFDF8] text-[#7C2D12] shadow-xs' : 'text-[#5A4C40] hover:text-[#1C1612]'
-                }`}
-              >
-                Rápido
-              </button>
               <button
                 type="button"
                 onClick={() => setViewMode('canvas')}
@@ -570,42 +535,40 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
               </button>
             </div>
 
-            {viewMode !== 'native' && pdfDoc && (
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  disabled={currentPage <= 1}
-                  onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
-                  className="flex h-7 w-7 items-center justify-center rounded border border-[#D8CBB4] bg-[#FFFDF8] text-[#3D3127] hover:bg-[#F3EBDC] disabled:opacity-40"
-                  aria-label="Página anterior"
-                >
-                  <ChevronLeft className="h-3.5 w-3.5" />
-                </button>
-                <input
-                  type="number"
-                  min={1}
-                  max={numPages}
-                  value={currentPage}
-                  onChange={(e) => {
-                    const val = parseInt(e.target.value, 10);
-                    if (val >= 1 && val <= numPages) setCurrentPage(val);
-                  }}
-                  className="w-12 rounded border border-[#D8CBB4] bg-[#FFFDF8] px-1.5 py-0.5 text-center font-mono text-xs tabular-nums"
-                />
-                <span className="font-mono text-xs tabular-nums text-[#6B5D50]">/ {numPages}</span>
-                <button
-                  type="button"
-                  disabled={currentPage >= numPages}
-                  onClick={() => setCurrentPage((p) => Math.min(numPages, p + 1))}
-                  className="flex h-7 w-7 items-center justify-center rounded border border-[#D8CBB4] bg-[#FFFDF8] text-[#3D3127] hover:bg-[#F3EBDC] disabled:opacity-40"
-                  aria-label="Página siguiente"
-                >
-                  <ChevronRight className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            )}
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={currentPage <= 1}
+                onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                className="flex h-7 w-7 items-center justify-center rounded border border-[#D8CBB4] bg-[#FFFDF8] text-[#3D3127] hover:bg-[#F3EBDC] disabled:opacity-40"
+                aria-label="Página anterior"
+              >
+                <ChevronLeft className="h-3.5 w-3.5" />
+              </button>
+              <input
+                type="number"
+                min={1}
+                max={numPages}
+                value={currentPage}
+                onChange={(e) => {
+                  const val = parseInt(e.target.value, 10);
+                  if (val >= 1 && val <= numPages) setCurrentPage(val);
+                }}
+                className="w-12 rounded border border-[#D8CBB4] bg-[#FFFDF8] px-1.5 py-0.5 text-center font-mono text-xs tabular-nums"
+              />
+              <span className="font-mono text-xs tabular-nums text-[#6B5D50]">/ {numPages}</span>
+              <button
+                type="button"
+                disabled={currentPage >= numPages}
+                onClick={() => setCurrentPage((p) => Math.min(numPages, p + 1))}
+                className="flex h-7 w-7 items-center justify-center rounded border border-[#D8CBB4] bg-[#FFFDF8] text-[#3D3127] hover:bg-[#F3EBDC] disabled:opacity-40"
+                aria-label="Página siguiente"
+              >
+                <ChevronRight className="h-3.5 w-3.5" />
+              </button>
+            </div>
 
-            {viewMode === 'canvas' && pdfDoc && (
+            {viewMode === 'canvas' && (
               <div className="flex items-center gap-1">
                 <button
                   type="button"
@@ -641,7 +604,7 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
         )}
 
         {/* Main Viewport */}
-        <div ref={containerRef} className={`flex-1 overflow-auto bg-[#EBE2D2] ${isDrive || (isPdf && viewMode === 'native') ? 'p-2 sm:p-3' : 'p-4 sm:p-6'}`}>
+        <div ref={containerRef} className={`flex-1 overflow-auto bg-[#EBE2D2] ${isDrive ? 'p-2 sm:p-3' : 'p-4 sm:p-6'}`}>
           {isDrive ? (
             <div className="h-full min-h-[520px] w-full overflow-hidden rounded-md border border-[#D8CBB4] bg-white shadow-xs">
               <iframe
@@ -677,34 +640,18 @@ export const PreviewDrawer: React.FC<PreviewDrawerProps> = ({
                   </button>
                 </div>
               </div>
-            ) : viewMode === 'native' && activeNativeSrc ? (
-              <div className="relative h-full min-h-[520px] w-full overflow-hidden rounded-md border border-[#D8CBB4] bg-white shadow-xs">
-                {streamPdfUrl && !pdfBlobUrl && !iframeReady && (
-                  <div className="pointer-events-none absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 bg-[#FFFDF8]/90 text-[#4A3D32]">
-                    <Loader2 className="h-6 w-6 animate-spin text-[#7C2D12]" />
-                    <p className="text-xs font-medium">Cargando primeras páginas...</p>
-                  </div>
-                )}
-                <iframe
-                  title={item.cleanTitle}
-                  src={activeNativeSrc}
-                  onLoad={() => setIframeReady(true)}
-                  className="h-full w-full border-0"
-                />
-              </div>
             ) : viewMode === 'canvas' ? (
-              <div className="flex justify-center">
-                {!pdfDoc ? (
-                  <div className="flex items-center gap-2 py-12 text-xs text-[#6B5D50]">
-                    <Loader2 className="h-4 w-4 animate-spin text-[#7C2D12]" />
-                    Preparando páginas...
+              <div className="relative flex justify-center">
+                {renderingPage && (
+                  <div className="pointer-events-none absolute top-3 right-3 z-10 flex items-center gap-1.5 rounded-md border border-[#D8CBB4] bg-[#FFFDF8]/92 px-2.5 py-1 text-[11px] text-[#5A4C40] shadow-xs">
+                    <Loader2 className="h-3 w-3 animate-spin text-[#7C2D12]" />
+                    Página {currentPage}
                   </div>
-                ) : (
-                  <canvas
-                    ref={canvasRef}
-                    className="rounded border border-[#CFC0A5] bg-white shadow-md"
-                  />
                 )}
+                <canvas
+                  ref={canvasRef}
+                  className="rounded border border-[#CFC0A5] bg-white shadow-md"
+                />
               </div>
             ) : (
               <div className="mx-auto max-w-3xl rounded-lg border border-[#E4DAC8] bg-[#FFFDF8] p-5 shadow-xs">
