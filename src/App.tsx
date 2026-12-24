@@ -273,7 +273,7 @@ export default function App() {
   };
 
   return (
-    <div className="bsj-page-enter relative flex min-h-screen flex-col text-[#1C1612]">
+    <div className="relative flex min-h-screen flex-col text-[#1C1612]">
       <OpeningBookSplash />
 
       {/* Fixed atmospheric background of classic bookshelves */}
